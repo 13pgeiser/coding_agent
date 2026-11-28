@@ -59,11 +59,11 @@ on first run.
 
 ## Tools available to the agent
 
-| Tool         | Behavior                                             |
+| Tool | Behavior |
 |--------------|------------------------------------------------------|
-| `run_shell`  | Runs a bash command (240s timeout)                     |
-| `write_file` | Writes/overwrites a file with the given content      |
-| `read_file`  | Reads a file's contents                              |
+| `run_shell` | Runs a bash command (240s timeout) |
+| `write_file` | Writes/overwrites a file with the given content |
+| `read_file` | Reads a file's contents |
 
 ## Layout
 
