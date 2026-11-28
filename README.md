@@ -1,0 +1,59 @@
+# coding_agent
+
+A tiny, local LLM-driven coding agent — a hand-rolled OpenAI tool-calling loop
+that talks to your own model server instead of a paid API.
+
+The agent reads, writes, and runs shell commands to complete a task end-to-end
+(write code, run tests, debug) until the model replies without calling a tool.
+
+## How it works
+
+1. `main.py` defines three tools for the model: `run_shell`, `write_file`, `read_file`.
+2. It sends the task + tool definitions to an OpenAI-compatible endpoint.
+3. The model calls a tool, `main.py` runs it locally, feeds the output back,
+   and repeats — up to `max_steps` (default 10).
+4. When the model stops requesting tools, it's done.
+
+## Prerequisites
+
+- **A local LLM server** reachable at `http://localhost:9931/v1`
+  (any OpenAI-compatible server: vLLM, llama.cpp, text-generation-inference, …).
+  This is the only external dependency; without it the agent can't run.
+- Python 3 with `pip`.
+
+## Run
+
+```bash
+bash main.sh      # creates the venv, installs deps, and runs main.py
+```
+
+`main.sh` sets up a virtualenv on first run. Equivalent manual setup:
+
+```bash
+python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
+./venv/bin/python main.py
+```
+
+## Configure
+
+- **Task** — the prompt is hardcoded in `__main__` at the bottom of `main.py`
+  (there is no CLI argument). Edit that variable to change what the agent does.
+- **Model** — set the `MODEL` constant at the top of `main.py` to whatever your
+  proxy serves (defaults to `gpt-4o` for the demo).
+- **Endpoint** — the base URL is hardcoded in the `OpenAI(...)` client in
+  `main.py`; point it at your server.
+
+## Tools available to the agent
+
+| Tool         | Behavior                                             |
+|--------------|------------------------------------------------------|
+| `run_shell`  | Runs a bash command (30s → 240s timeout)             |
+| `write_file` | Writes/overwrites a file with the given content      |
+| `read_file`  | Reads a file's contents                              |
+
+## Layout
+
+- `main.py` — tool definitions, local tool implementations, and the agent loop.
+- `main.sh` — venv bootstrap + run wrapper.
+- `requirements.txt` — pinned dependencies (`openai==3.60.0`).
+- `AGENTS.md` — notes for future agents working in this repo.
