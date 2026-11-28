@@ -54,6 +54,8 @@ on first run.
   proxy serves (defaults to `local`).
 - **Endpoint** — the base URL is `BASE_URL` in `coding_agent/config.py`; point
   it at your server.
+- **Behavior** — the step cap (`max_steps`, default 10) and the `run_shell`
+  timeout (`SHELL_TIMEOUT`, 240s) are also in `coding_agent/config.py`.
 
 ## Tools available to the agent
 
@@ -66,7 +68,8 @@ on first run.
 ## Layout
 
 - `coding_agent/` — the package: everything except the entry point.
-  - `config.py` — OpenAI client, endpoint (`BASE_URL`), and `MODEL`.
+  - `config.py` — OpenAI client, endpoint (`BASE_URL`), `MODEL`, and agent
+    tunables (`SYSTEM_PROMPT`, `max_steps`, `run_shell` timeout).
   - `tools.py` — tool definitions and the local tool implementations.
   - `agent.py` — the agent loop (`run_agent`).
 - `main.py` — thin entry point with the hardcoded demo task.

@@ -3,6 +3,8 @@
 import subprocess
 from typing import Any
 
+from coding_agent.config import SHELL_TIMEOUT
+
 # Tool definitions sent to the model. These are raw API-shaped dicts; typed as
 # `Any` because OpenAI's parameter union is stricter than hand-built payloads.
 TOOLS: list[Any] = [
@@ -50,9 +52,6 @@ TOOLS: list[Any] = [
         },
     },
 ]
-
-# Timeout (seconds) for run_shell.
-SHELL_TIMEOUT = 240
 
 
 def execute_tool(name: str, args: dict) -> str:

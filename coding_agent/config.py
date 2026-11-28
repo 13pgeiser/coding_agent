@@ -1,4 +1,4 @@
-"""Client configuration for the local LLM proxy."""
+"""Configuration and constants for the local LLM-driven agent."""
 
 from openai import OpenAI
 
@@ -7,6 +7,18 @@ BASE_URL = "http://localhost:9931/v1"
 
 # Model name must match what your local proxy (localhost:9931) exposes.
 MODEL = "local"
+
+# System prompt prepended to every conversation.
+SYSTEM_PROMPT = (
+    "You are an autonomous coding agent. Use the provided tools to write, "
+    "test, and debug code until the user's task is fully verified."
+)
+
+# Max number of tool-calling steps before the agent stops.
+MAX_STEPS = 100
+
+# Timeout (seconds) for run_shell.
+SHELL_TIMEOUT = 240
 
 # OpenAI-compatible client.
 client = OpenAI(

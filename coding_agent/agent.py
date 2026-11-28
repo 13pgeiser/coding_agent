@@ -5,16 +5,11 @@ from typing import Any, cast
 
 from openai.types.chat import ChatCompletionMessageFunctionToolCall
 
-from coding_agent.config import MODEL, client
+from coding_agent.config import MAX_STEPS, MODEL, SYSTEM_PROMPT, client
 from coding_agent.tools import TOOLS, execute_tool
 
-SYSTEM_PROMPT = (
-    "You are an autonomous coding agent. Use the provided tools to write, "
-    "test, and debug code until the user's task is fully verified."
-)
 
-
-def run_agent(task: str, max_steps: int = 10) -> None:
+def run_agent(task: str, max_steps: int = MAX_STEPS) -> None:
     """Drive the agent until the model stops requesting tools (or max_steps)."""
     messages: list[Any] = [
         {"role": "system", "content": SYSTEM_PROMPT},

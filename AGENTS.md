@@ -20,22 +20,24 @@ Runtime dependency is `openai`; `ruff` and `ty` are dev tools. All are listed in
 ## Prerequisites (the thing that breaks)
 
 The agent loop calls a **local LLM proxy**, not a real API. It must be running
-and reachable at `http://localhost:9931/v1` before `main.py` runs. There is no
-fallback endpoint and no config file to point elsewhere — the URL is hardcoded in
-`main.py` (`client = OpenAI(base_url=...)`). Bring up your own server there
+and reachable at `http://localhost:9931/v1` before `main.py` runs. The endpoint
+is `BASE_URL` in `coding_agent/config.py`; there is no other endpoint to point it
+at. Bring up your own server there
 (e.g. an OpenAI-compatible server such as vLLM / llama.cpp / text-generation-inference).
 
 ## Task / behavior
 
 - The task is **hardcoded** in `main.py` `__main__` as the `prompt` variable.
   Edit that variable to change what the agent does; there is no CLI argument.
-- The agent has three tools: `run_shell` (bash, 240s timeout), `write_file`, `read_file`.
-- Loop is capped at `max_steps=10`; stop when the model stops requesting tools.
+- The agent has three tools: `run_shell` (bash, `SHELL_TIMEOUT` = 240s), `write_file`, `read_file`.
+- Loop is capped at `max_steps` (= 10); stop when the model stops requesting tools.
+- Tunables (`max_steps`, `SHELL_TIMEOUT`, `SYSTEM_PROMPT`) live in `coding_agent/config.py`.
 
 ## Structure
 
 - `coding_agent/` — the package: everything except the entry point.
-  - `config.py` — OpenAI client, endpoint (`BASE_URL`), and `MODEL`.
+  - `config.py` — OpenAI client, endpoint (`BASE_URL`), `MODEL`, and agent
+    constants (`SYSTEM_PROMPT`, `max_steps`, `run_shell` timeout).
   - `tools.py` — tool definitions and the local tool implementations.
   - `agent.py` — the agent loop (`run_agent`).
 - `main.py` — thin entry point (imports `run_agent` from the package and runs the
