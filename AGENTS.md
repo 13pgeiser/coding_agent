@@ -1,0 +1,38 @@
+# AGENTS.md
+
+Local LLM-driven coding agent built as a hand-rolled OpenAI tool-calling loop.
+
+## Run
+
+```bash
+bash main.sh   # creates venv, installs requirements, runs main.py
+```
+
+Manual setup (same effect as `main.sh`):
+
+```bash
+python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
+./venv/bin/python main.py
+```
+
+Requirements are pinned in `requirements.txt` (`openai==3.60.0`).
+
+## Prerequisites (the thing that breaks)
+
+The agent loop calls a **local LLM proxy**, not a real API. It must be running
+and reachable at `http://localhost:9931/v1` before `main.py` runs. There is no
+fallback endpoint and no config file to point elsewhere — the URL is hardcoded in
+`main.py` (`client = OpenAI(base_url=...)`). Bring up your own server there
+(e.g. an OpenAI-compatible server such as vLLM / llama.cpp / text-generation-inference).
+
+## Task / behavior
+
+- The task is **hardcoded** in `main.py` `__main__` as the `prompt` variable.
+  Edit that variable to change what the agent does; there is no CLI argument.
+- The agent has three tools: `run_shell` (bash, 240s timeout), `write_file`, `read_file`.
+- Loop is capped at `max_steps=10`; stop when the model stops requesting tools.
+
+## Structure
+
+- `main.py` — everything: tool definitions, local tool implementations, agent loop.
+- `main.sh` — venv bootstrap + run wrapper.
