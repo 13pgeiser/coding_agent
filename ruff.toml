@@ -1,0 +1,11 @@
+# Ruff configuration for the coding_agent package.
+# https://docs.astral.sh/ruff/configuration/
+
+line-length = 120
+
+[lint]
+# A minimal, sensible default:
+#   E   pycodestyle errors
+#   F   pyflakes
+#   I   isort
+select = ["E", "F", "I"]

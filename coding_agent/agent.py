@@ -1,8 +1,11 @@
 """The agent loop."""
 
 import json
+from typing import Any, cast
 
-from coding_agent.config import client, MODEL
+from openai.types.chat import ChatCompletionMessageFunctionToolCall
+
+from coding_agent.config import MODEL, client
 from coding_agent.tools import TOOLS, execute_tool
 
 SYSTEM_PROMPT = (
@@ -13,7 +16,7 @@ SYSTEM_PROMPT = (
 
 def run_agent(task: str, max_steps: int = 10) -> None:
     """Drive the agent until the model stops requesting tools (or max_steps)."""
-    messages = [
+    messages: list[Any] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": task},
     ]
@@ -33,8 +36,12 @@ def run_agent(task: str, max_steps: int = 10) -> None:
             print(f"\n[Done]: {msg.content}")
             return
 
+        # All tools defined by this agent are function tools, so narrow the SDK's
+        # function/custom tool-call union down to the function variant.
+        func_tool_calls = cast("list[ChatCompletionMessageFunctionToolCall]", msg.tool_calls)
+
         # Execute every tool the model requested.
-        for tool_call in msg.tool_calls:
+        for tool_call in func_tool_calls:
             func_name = tool_call.function.name
             func_args = json.loads(tool_call.function.arguments)
             print(f"[Step {step + 1}] Calling {func_name}({func_args})")
@@ -42,10 +49,12 @@ def run_agent(task: str, max_steps: int = 10) -> None:
             result = execute_tool(func_name, func_args)
 
             # Feed the tool output back into the conversation history.
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": result,
-            })
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": result,
+                }
+            )
 
     print("\n[Stopped]: Reached maximum steps.")

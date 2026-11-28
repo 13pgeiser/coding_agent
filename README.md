@@ -34,6 +34,18 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 ./venv/bin/python main.py
 ```
 
+## Checks
+
+Format, lint, and type-check the repo:
+
+```bash
+bash check.sh
+```
+
+This runs shfmt + shellcheck on the shell scripts and ruff (format + lint) and
+ty (type-check) on the `coding_agent/` package. `check.sh` bootstraps the venv
+on first run.
+
 ## Configure
 
 - **Task** — the prompt is hardcoded in `__main__` at the bottom of `main.py`
@@ -47,7 +59,7 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 
 | Tool         | Behavior                                             |
 |--------------|------------------------------------------------------|
-| `run_shell`  | Runs a bash command (30s → 240s timeout)             |
+| `run_shell`  | Runs a bash command (240s timeout)                     |
 | `write_file` | Writes/overwrites a file with the given content      |
 | `read_file`  | Reads a file's contents                              |
 
@@ -59,5 +71,8 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
   - `agent.py` — the agent loop (`run_agent`).
 - `main.py` — thin entry point with the hardcoded demo task.
 - `main.sh` — venv bootstrap + run wrapper.
-- `requirements.txt` — pinned dependencies (`openai==3.60.0`).
+- `check.sh` — format + lint + type-check: shfmt and shellcheck (scripts),
+  ruff (format + lint) and ty (type-check) on `coding_agent/`.
+- `ruff.toml` — ruff config (line length 120, rules E/F/I).
+- `requirements.txt` — dependencies (`openai`, plus `ruff` and `ty` dev tools).
 - `AGENTS.md` — notes for future agents working in this repo.

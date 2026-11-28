@@ -15,7 +15,7 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 ./venv/bin/python main.py
 ```
 
-Requirements are pinned in `requirements.txt` (`openai==3.60.0`).
+Runtime dependency is `openai`; `ruff` and `ty` are dev tools. All are listed in `requirements.txt`.
 
 ## Prerequisites (the thing that breaks)
 
