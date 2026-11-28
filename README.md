@@ -8,7 +8,7 @@ The agent reads, writes, and runs shell commands to complete a task end-to-end
 
 ## How it works
 
-1. `main.py` defines three tools for the model: `run_shell`, `write_file`, `read_file`.
+1. The `coding_agent` package defines three tools for the model: `run_shell`, `write_file`, `read_file`.
 2. It sends the task + tool definitions to an OpenAI-compatible endpoint.
 3. The model calls a tool, `main.py` runs it locally, feeds the output back,
    and repeats — up to `max_steps` (default 10).
@@ -38,10 +38,10 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 
 - **Task** — the prompt is hardcoded in `__main__` at the bottom of `main.py`
   (there is no CLI argument). Edit that variable to change what the agent does.
-- **Model** — set the `MODEL` constant at the top of `main.py` to whatever your
-  proxy serves (defaults to `gpt-4o` for the demo).
-- **Endpoint** — the base URL is hardcoded in the `OpenAI(...)` client in
-  `main.py`; point it at your server.
+- **Model** — set `MODEL` in `coding_agent/config.py` to whatever your
+  proxy serves (defaults to `local`).
+- **Endpoint** — the base URL is `BASE_URL` in `coding_agent/config.py`; point
+  it at your server.
 
 ## Tools available to the agent
 
@@ -53,7 +53,11 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 
 ## Layout
 
-- `main.py` — tool definitions, local tool implementations, and the agent loop.
+- `coding_agent/` — the package: everything except the entry point.
+  - `config.py` — OpenAI client, endpoint (`BASE_URL`), and `MODEL`.
+  - `tools.py` — tool definitions and the local tool implementations.
+  - `agent.py` — the agent loop (`run_agent`).
+- `main.py` — thin entry point with the hardcoded demo task.
 - `main.sh` — venv bootstrap + run wrapper.
 - `requirements.txt` — pinned dependencies (`openai==3.60.0`).
 - `AGENTS.md` — notes for future agents working in this repo.

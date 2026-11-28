@@ -34,5 +34,10 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
 
 ## Structure
 
-- `main.py` — everything: tool definitions, local tool implementations, agent loop.
+- `coding_agent/` — the package: everything except the entry point.
+  - `config.py` — OpenAI client, endpoint (`BASE_URL`), and `MODEL`.
+  - `tools.py` — tool definitions and the local tool implementations.
+  - `agent.py` — the agent loop (`run_agent`).
+- `main.py` — thin entry point (imports `run_agent` from the package and runs the
+  hardcoded demo task).
 - `main.sh` — venv bootstrap + run wrapper.
