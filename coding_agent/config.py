@@ -17,6 +17,10 @@ SYSTEM_PROMPT = (
 # Max number of tool-calling steps before the agent stops.
 MAX_STEPS = 100
 
+# Reasoning effort passed to the model for every request. Omit `extra_body` to
+# disable; this model streams its reasoning into `reasoning_content`.
+REASONING_EFFORT = "medium"
+
 # Timeout (seconds) for run_shell.
 SHELL_TIMEOUT = 240
 

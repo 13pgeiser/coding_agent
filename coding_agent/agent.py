@@ -5,7 +5,13 @@ from typing import Any, cast
 
 from openai.types.chat import ChatCompletionMessageFunctionToolCall
 
-from coding_agent.config import MAX_STEPS, MODEL, SYSTEM_PROMPT, client
+from coding_agent.config import (
+    MAX_STEPS,
+    MODEL,
+    REASONING_EFFORT,
+    SYSTEM_PROMPT,
+    client,
+)
 from coding_agent.tools import TOOLS, execute_tool
 
 
@@ -21,10 +27,17 @@ def run_agent(task: str, max_steps: int = MAX_STEPS) -> None:
             model=MODEL,
             messages=messages,
             tools=TOOLS,
+            extra_body={"reasoning_effort": REASONING_EFFORT},
         )
 
         msg = response.choices[0].message
         messages.append(msg)
+
+        # Show the model's internal reasoning when the proxy streams it. The
+        # field isn't in this SDK's static types, so read it off the model.
+        reasoning = getattr(msg, "reasoning_content", None)
+        if reasoning:
+            print(f"\n[Reasoning]: {reasoning.strip()}")
 
         # If the model didn't call a tool, it's finished and replying to the user.
         if not msg.tool_calls:
