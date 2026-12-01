@@ -24,14 +24,7 @@ The agent reads, writes, and runs shell commands to complete a task end-to-end
 ## Run
 
 ```bash
-bash main.sh      # creates the venv, installs deps, and runs main.py
-```
-
-`main.sh` sets up a virtualenv on first run. Equivalent manual setup:
-
-```bash
-python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
-./venv/bin/python main.py
+make run          # creates the venv, installs deps, and runs main.py
 ```
 
 ## Checks
@@ -39,12 +32,18 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 Format, lint, and type-check the repo:
 
 ```bash
-bash check.sh
+make check        # (the default target)
 ```
 
-This runs shfmt + shellcheck on the shell scripts and ruff (format + lint) and
-ty (type-check) on the `coding_agent/` package. `check.sh` bootstraps the venv
-on first run.
+This runs mdformat on the markdown, ruff (format + lint) and ty (type-check) on
+the `coding_agent/` package. `make check` bootstraps the venv on first run.
+(Docker is no longer needed — there are no shell scripts to format or lint.)
+
+Clean up temporary files (the venv and caches):
+
+```bash
+make mrproper
+```
 
 ## Configure
 
@@ -73,9 +72,8 @@ on first run.
   - `tools.py` — tool definitions and the local tool implementations.
   - `agent.py` — the agent loop (`run_agent`).
 - `main.py` — thin entry point with the hardcoded demo task.
-- `main.sh` — venv bootstrap + run wrapper.
-- `check.sh` — format + lint + type-check: shfmt and shellcheck (scripts),
-  ruff (format + lint) and ty (type-check) on `coding_agent/`.
+- `Makefile` — `make run` (bootstrap venv + run), `make check` (format + lint +
+  type-check), and `make mrproper` (delete venv and temp files).
 - `ruff.toml` — ruff config (line length 120, rules E/F/I).
 - `requirements.txt` — dependencies (`openai`, plus `ruff` and `ty` dev tools).
 - `AGENTS.md` — notes for future agents working in this repo.

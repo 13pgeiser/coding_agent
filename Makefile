@@ -1,0 +1,40 @@
+VENV := venv
+PYTHON := $(VENV)/bin/python
+
+# Default target: verify the codebase.
+.DEFAULT_GOAL := check
+
+.PHONY: help bootstrap check run mrproper
+
+## Print this help.
+help:
+	@echo "make check       bootstrap the venv (if needed), then format + lint + type-check"
+	@echo "make run         bootstrap the venv (if needed), then run main.py"
+	@echo "make mrproper    delete the venv and other temporary files"
+
+# Create the venv and install dependencies on first run.
+# No-op once the venv interpreter exists.
+bootstrap:
+	@if [ ! -x "$(PYTHON)" ]; then \
+		rm -rf $(VENV); \
+		python3 -m venv $(VENV); \
+		$(PYTHON) -m pip install -r requirements.txt; \
+	fi
+
+# Format + lint + type-check. shfmt/shellcheck are gone: there are no shell
+# scripts left to format or lint, so Docker is no longer required.
+check: bootstrap
+	$(PYTHON) -m mdformat --number $(wildcard *.md)
+	$(PYTHON) -m ruff format coding_agent
+	$(PYTHON) -m ruff check coding_agent
+	# ty resolves imports against the ambient environment, so point it at the venv.
+	VIRTUAL_ENV=$(CURDIR)/$(VENV) $(PYTHON) -m ty check coding_agent
+
+# Run the agent.
+run: bootstrap
+	$(PYTHON) main.py
+
+# Remove the venv and all temporary build/cache artifacts.
+mrproper:
+	rm -rf $(VENV) .ruff_cache .pytest_cache
+	find . -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true

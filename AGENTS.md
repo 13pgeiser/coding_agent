@@ -5,10 +5,10 @@ Local LLM-driven coding agent built as a hand-rolled OpenAI tool-calling loop.
 ## Run
 
 ```bash
-bash main.sh   # creates venv, installs requirements, runs main.py
+make run       # creates venv, installs requirements, runs main.py
 ```
 
-Manual setup (same effect as `main.sh`):
+Manual setup (same effect as `make run`):
 
 ```bash
 python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
@@ -42,4 +42,5 @@ at. Bring up your own server there
   - `agent.py` — the agent loop (`run_agent`).
 - `main.py` — thin entry point (imports `run_agent` from the package and runs the
   hardcoded demo task).
-- `main.sh` — venv bootstrap + run wrapper.
+- `Makefile` — `make run` (bootstrap venv + run), `make check` (format + lint +
+  type-check), `make mrproper` (delete venv and temp files).
