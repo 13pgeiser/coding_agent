@@ -15,7 +15,7 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 ./venv/bin/python main.py
 ```
 
-Runtime dependency is `openai`; `ruff` and `ty` are dev tools. All are listed in `requirements.txt`.
+Runtime dependencies are `openai` (the LLM client) and `rich` (terminal output); `ruff` and `ty` are dev tools. All are listed in `requirements.txt`.
 
 ## Prerequisites (the thing that breaks)
 

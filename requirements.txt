@@ -1,4 +1,5 @@
 openai
+rich
 ruff
 ty
 mdformat
