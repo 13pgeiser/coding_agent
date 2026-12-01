@@ -40,6 +40,18 @@ This runs mdformat on the markdown, ruff (format + lint) and ty (type-check) on
 the `coding_agent/` package. `make check` bootstraps the venv on first run.
 (Docker is no longer needed — there are no shell scripts to format or lint.)
 
+Run the unit tests (no LLM proxy required — they exercise the tools and the
+loop helpers directly):
+
+```bash
+make test
+```
+
+Tests live in `tests/` and cover `coding_agent/tools.py` (every tool:
+`run_shell`, `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`) and
+`coding_agent/agent.py` (the pure tool-call helpers). Git and shell tests create
+throwaway worktrees in a temp dir so the repo under test is never modified.
+
 Clean up temporary files (the venv and caches):
 
 ```bash

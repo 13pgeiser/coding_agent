@@ -42,5 +42,7 @@ at. Bring up your own server there
   - `agent.py` — the agent loop (`run_agent`).
 - `main.py` — thin entry point (imports `run_agent` from the package and runs the
   hardcoded demo task).
+- `tests/` — unit tests for `coding_agent/tools.py` and `coding_agent/agent.py`
+  (run with `make test`; they need no LLM proxy).
 - `Makefile` — `make run` (bootstrap venv + run), `make check` (format + lint +
   type-check), `make mrproper` (delete venv and temp files).
