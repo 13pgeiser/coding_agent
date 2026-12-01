@@ -1,9 +1,8 @@
 """The agent loop."""
 
 import json
-from typing import Any, cast
+from typing import Any
 
-from openai.types.chat import ChatCompletionMessageFunctionToolCall
 from rich.console import Console
 from rich.markdown import Markdown
 
@@ -11,6 +10,7 @@ from coding_agent.config import (
     MAX_STEPS,
     MODEL,
     REASONING_EFFORT,
+    STREAM,
     SYSTEM_PROMPT,
     client,
 )
@@ -49,6 +49,90 @@ def _render_done(content: str) -> None:
     console.print(Markdown(content.strip()))
 
 
+def _msg_tool_calls(msg: Any) -> list[dict[str, Any]]:
+    """Normalise either an SDK message or a streamed dict to tool-call entries.
+
+    Each entry is `{"id", "name", "arguments"}` so the execution loop below can
+    handle the non-streaming SDK object and the streaming dict uniformly.
+    """
+    if isinstance(msg, dict):
+        entries = []
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            entries.append({"id": tc.get("id"), "name": fn.get("name"), "arguments": fn.get("arguments", "")})
+        return entries
+    return [{"id": tc.id, "name": tc.function.name, "arguments": tc.function.arguments} for tc in msg.tool_calls or []]
+
+
+def _stream_step(messages: list[Any]) -> dict:
+    """Drive one request as an SSE stream, rendering reasoning live.
+
+    The local proxy streams reasoning per token via `delta.reasoning_content`
+    (the same field the non-streaming message exposes) and content/tool calls as
+    deltas. Tool calls accumulate by their `index` because the name and arguments
+    arrive across several chunks. Returns a dict-shaped assistant message, as the
+    OpenAI API expects one in the conversation history.
+    """
+    # NOTE: attribute access only. Calling model_dump() on each streamed chunk
+    # segfaults this SDK's pydantic v2 build (extra-allow fields); getattr is
+    # safe and is how the proxy's custom fields (reasoning_content) are read.
+    stream = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        tools=TOOLS,
+        extra_body={"reasoning_effort": REASONING_EFFORT},
+        stream=True,
+    )
+
+    content_parts: list[str] = []
+    tool_calls: dict[int, dict] = {}
+    streamed_label = False
+    try:
+        for chunk in stream:
+            if not getattr(chunk, "choices", None):
+                continue
+            delta = chunk.choices[0].delta
+            reasoning = getattr(delta, "reasoning_content", None)
+            if reasoning:
+                # Stream it live as it is generated, dim like the non-stream block,
+                # with a one-time label so the block is identifiable.
+                if not streamed_label:
+                    console.print()
+                    console.print("[dim]reasoning[/]", style="dim")
+                    streamed_label = True
+                console.print(reasoning, end="", style="dim", soft_wrap=True)
+                continue
+            content = getattr(delta, "content", None)
+            if content:
+                content_parts.append(content)
+            for tool_call in getattr(delta, "tool_calls", None) or []:
+                index = tool_call.index
+                entry = tool_calls.setdefault(
+                    index, {"id": tool_call.id, "type": tool_call.type, "name": "", "arguments": ""}
+                )
+                fn = getattr(tool_call, "function", None)
+                if fn and getattr(fn, "name", None):
+                    entry["name"] += fn.name
+                if fn and getattr(fn, "arguments", None):
+                    entry["arguments"] += fn.arguments
+    finally:
+        console.print()  # newline after the live reasoning run
+        stream.close()
+
+    content = "".join(content_parts)
+    msg: dict = {"role": "assistant", "content": content}
+    if tool_calls:
+        msg["tool_calls"] = [
+            {
+                "id": tc["id"],
+                "type": tc["type"],
+                "function": {"name": tc["name"], "arguments": tc["arguments"]},
+            }
+            for tc in tool_calls.values()
+        ]
+    return msg
+
+
 def run_agent(task: str, max_steps: int = MAX_STEPS) -> None:
     """Drive the agent until the model stops requesting tools (or max_steps)."""
     console.print(f"[bold]Task:[/] {task}\n")
@@ -59,45 +143,45 @@ def run_agent(task: str, max_steps: int = MAX_STEPS) -> None:
     ]
 
     for step in range(max_steps):
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=messages,
-            tools=TOOLS,
-            extra_body={"reasoning_effort": REASONING_EFFORT},
-        )
+        if STREAM:
+            msg: Any = _stream_step(messages)
+        else:
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                tools=TOOLS,
+                extra_body={"reasoning_effort": REASONING_EFFORT},
+            )
+            msg = response.choices[0].message
+            # Show the model's internal reasoning when the proxy streams it. The
+            # field isn't in this SDK's static types, so read it off the model.
+            reasoning = getattr(msg, "reasoning_content", None)
+            if reasoning:
+                _render_reasoning(reasoning)
 
-        msg = response.choices[0].message
         messages.append(msg)
 
-        # Show the model's internal reasoning when the proxy streams it. The
-        # field isn't in this SDK's static types, so read it off the model.
-        reasoning = getattr(msg, "reasoning_content", None)
-        if reasoning:
-            _render_reasoning(reasoning)
-
         # If the model didn't call a tool, it's finished and replying to the user.
-        if not msg.tool_calls:
-            if msg.content:
-                _render_done(msg.content)
+        tool_calls = _msg_tool_calls(msg)
+        if not tool_calls:
+            content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+            if content:
+                _render_done(content)
             return
 
-        # All tools defined by this agent are function tools, so narrow the SDK's
-        # function/custom tool-call union down to the function variant.
-        func_tool_calls = cast("list[ChatCompletionMessageFunctionToolCall]", msg.tool_calls)
+        # Every tool defined by this agent is a function tool, so each entry is
+        # {"id", "name", "arguments"} regardless of streaming mode.
+        for tool_call in tool_calls:
+            func_args = json.loads(tool_call["arguments"] or "{}")
+            _render_tool_call(step + 1, tool_call["name"], func_args)
 
-        # Execute every tool the model requested.
-        for tool_call in func_tool_calls:
-            func_name = tool_call.function.name
-            func_args = json.loads(tool_call.function.arguments)
-            _render_tool_call(step + 1, func_name, func_args)
-
-            result = execute_tool(func_name, func_args)
+            result = execute_tool(tool_call["name"], func_args)
 
             # Feed the tool output back into the conversation history.
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": tool_call.id,
+                    "tool_call_id": tool_call["id"],
                     "content": result,
                 }
             )

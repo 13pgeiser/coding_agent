@@ -21,6 +21,13 @@ MAX_STEPS = 100
 # disable; this model streams its reasoning into `reasoning_content`.
 REASONING_EFFORT = "medium"
 
+# Stream each request (server-sent events) so the model's reasoning appears live
+# instead of only after the whole reply is buffered. When False, fall back to the
+# single non-streaming request and print reasoning as a block afterwards. The
+# local proxy at BASE_URL must support SSE streaming; the OpenAI-compatible
+# `stream=True` path is what enables live reasoning.
+STREAM = True
+
 # Timeout (seconds) for run_shell.
 SHELL_TIMEOUT = 240
 
