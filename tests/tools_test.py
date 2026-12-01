@@ -6,6 +6,7 @@ These exercise the filesystem, shell, and git-backed tools directly through
 ``tmp_path`` to avoid touching the repo under test.
 """
 
+import http.server
 import subprocess
 
 import pytest
@@ -524,6 +525,102 @@ def test_web_search_returns_formatted_or_honest_error():
 
 def test_web_search_rejects_empty_query():
     assert "query is required" in execute_tool("web_search", {"query": "   "})
+
+
+# --------------------------------------------------------------------------- #
+# _http_get retries                                                           #
+# --------------------------------------------------------------------------- #
+class _FlakyHandler(http.server.BaseHTTPRequestHandler):
+    """Serves ``body`` once, but returns ``fail_code`` for the first ``fail_times``
+    requests. Counters are class-level so a test can inspect how many times the
+    server was hit, then reset them via the :func:`flaky_server` fixture."""
+
+    requests = 0
+    fail_times = 0
+    fail_code = 500
+    body = b"payload"
+
+    def do_GET(self):
+        type(self).requests += 1
+        if type(self).requests <= type(self).fail_times:
+            self.send_response(type(self).fail_code)
+            self.end_headers()
+            self.wfile.write(b"error")
+        else:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(self.body)
+
+    def log_message(self, *args):  # silence per-request logging
+        pass
+
+
+@pytest.fixture()
+def flaky_server():
+    import socketserver
+    import threading
+
+    _FlakyHandler.requests = 0
+    _FlakyHandler.fail_times = 0
+    _FlakyHandler.fail_code = 500
+    _FlakyHandler.body = b"payload"
+    with socketserver.TCPServer(("127.0.0.1", 0), _FlakyHandler) as httpd:
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            httpd.shutdown()
+            thread.join()
+            _FlakyHandler.requests = 0
+
+
+@pytest.fixture()
+def no_sleep(monkeypatch):
+    """Collapse the retry backoff so retry tests stay instant."""
+    monkeypatch.setattr(tools.time, "sleep", lambda _seconds: None)
+
+
+def test_http_get_retries_then_succeeds(flaky_server, no_sleep):
+    _FlakyHandler.fail_times = 2
+    status, _content_type, data = tools._http_get(flaky_server + "/x", timeout=5, max_bytes=100)
+    assert status == 200
+    assert data == b"payload"
+    assert _FlakyHandler.requests == 3  # 2 failures + 1 success
+
+
+def test_http_get_gives_up_after_max_attempts(flaky_server, no_sleep):
+    _FlakyHandler.fail_times = 99  # keep failing well past the attempt cap
+    with pytest.raises(tools._NetworkError):
+        tools._http_get(flaky_server + "/x", timeout=5, max_bytes=100)
+    assert _FlakyHandler.requests == tools.NETWORK_MAX_ATTEMPTS
+
+
+def test_http_get_does_not_retry_client_errors(flaky_server, no_sleep):
+    # A single 4xx is surfaced on the first attempt and never retried (a 5xx with
+    # the same fail count would be retried up to the attempt cap).
+    _FlakyHandler.fail_code = 404
+    _FlakyHandler.fail_times = 1
+    with pytest.raises(tools._NetworkError, match="404"):
+        tools._http_get(flaky_server + "/x", timeout=5, max_bytes=100)
+    assert _FlakyHandler.requests == 1
+
+
+def test_fetch_retries_then_succeeds(flaky_server, no_sleep, tmp_path):
+    (tmp_path / "x").write_bytes(b"payload")
+    _FlakyHandler.fail_times = 1
+    result = execute_tool("fetch", {"url": f"{flaky_server}/x"})
+    assert result.startswith("HTTP 200")
+    assert "payload" in result
+
+
+def test_fetch_surfaces_after_exhausting_retries(flaky_server, no_sleep):
+    # Always returns 500 -> exhausted -> surfaced as an error, not raised.
+    _FlakyHandler.fail_times = 99
+    result = execute_tool("fetch", {"url": f"{flaky_server}/x"})
+    assert result.startswith("fetch error")
+    assert _FlakyHandler.requests == tools.NETWORK_MAX_ATTEMPTS
 
 
 # --------------------------------------------------------------------------- #

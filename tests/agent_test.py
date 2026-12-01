@@ -4,6 +4,8 @@ These cover the string/tool-call handling that doesn't require the LLM proxy,
 so they run without a server running at ``BASE_URL``.
 """
 
+import pytest
+
 from coding_agent import agent
 from coding_agent.agent import _collapse, _msg_tool_calls
 
@@ -95,3 +97,181 @@ def test_msg_tool_calls_from_sdk_message():
 
 def test_msg_tool_calls_none_tool_calls():
     assert _msg_tool_calls(_SdkMsg(None)) == []
+
+
+# --------------------------------------------------------------------------- #
+# save_session / load_session / _message_to_dict                              #
+# --------------------------------------------------------------------------- #
+def test_message_to_dict_dict_passthrough():
+    # A plain dict history entry is returned unchanged.
+    msg = {"role": "assistant", "content": "hi", "tool_calls": []}
+    assert agent._message_to_dict(msg) == msg
+
+
+def test_message_to_dict_from_sdk_message():
+    # The non-streaming SDK message is normalised to the same dict shape, so the
+    # whole history round-trips through JSON and can be fed back on resume.
+    msg = _SdkMsg([_ToolCall("c1", "read_file", '{"path": "a.py"}')])
+    entry = agent._message_to_dict(msg)
+    assert entry == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+            }
+        ],
+    }
+
+
+def test_save_then_load_roundtrip(tmp_path):
+    from coding_agent.agent import load_session, save_session
+
+    path = str(tmp_path / "session.json")
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+    ]
+    result = save_session(path, "the task", messages)
+    assert result.startswith("Session saved (2 messages)")
+
+    payload = load_session(path)
+    assert payload["task"] == "the task"
+    assert payload["messages"] == messages
+
+
+def test_load_session_rejects_missing_file(tmp_path):
+    from coding_agent.agent import load_session
+
+    with pytest.raises(FileNotFoundError):
+        load_session(str(tmp_path / "nope.json"))
+
+
+def test_load_session_rejects_empty(tmp_path):
+    from coding_agent.agent import load_session
+
+    path = tmp_path / "empty.json"
+    path.write_text("[]")
+    with pytest.raises(ValueError, match="not a valid session file"):
+        load_session(str(path))
+
+
+# --------------------------------------------------------------------------- #
+# run_agent checkpoint / resume_session (fake client, no live proxy)           #
+# --------------------------------------------------------------------------- #
+class _Msg:
+    def __init__(self, content=None, tool_calls=None):
+        self.content = content
+        self.tool_calls = tool_calls
+
+
+class _Response:
+    def __init__(self, message):
+        self.choices = [type("C", (), {"message": message})()]
+
+
+class _RecordingClient:
+    """Stand-in for the OpenAI client. Returns queued messages in order and
+    records every history it was asked to send, so tests can assert the loop
+    fed the right messages back (e.g. after a resume).
+
+    Mirrors the ``client.chat.completions.create`` access pattern used by
+    :func:`run_agent` so the real code path is exercised unchanged.
+    """
+
+    def __init__(self, messages):
+        self._queue = list(messages)
+        self.seen: list[list[dict]] = []
+        self.chat = _Chat(self)
+
+    def create(self, messages, **kwargs):
+        # Snapshot so appending the reply afterwards doesn't change what this
+        # call was asked to send.
+        self.seen.append(list(messages))
+        return _Response(self._queue.pop(0))
+
+
+class _Completions:
+    def __init__(self, creator):
+        self._creator = creator
+
+    def create(self, messages, **kwargs):
+        return self._creator.create(messages, **kwargs)
+
+
+class _Chat:
+    def __init__(self, creator):
+        self.completions = _Completions(creator)
+
+
+@pytest.fixture()
+def no_stream(monkeypatch):
+    monkeypatch.setattr("coding_agent.agent.STREAM", False)
+
+
+def test_run_agent_writes_session_checkpoint(tmp_path, no_stream, monkeypatch):
+    from coding_agent import agent as agent_mod
+    from coding_agent.agent import load_session
+
+    monkeypatch.setattr(agent_mod, "execute_tool", lambda name, args: "canned result")
+    client = _RecordingClient(
+        [
+            _Msg(tool_calls=[_ToolCall("c1", "read_file", '{"path": "a.py"}')]),
+            _Msg(content="all done"),
+        ]
+    )
+    monkeypatch.setattr(agent_mod, "client", client)
+
+    path = str(tmp_path / "session.json")
+    agent_mod.run_agent("do the thing", session_path=path)
+
+    payload = load_session(path)
+    roles = [m.get("role") for m in payload["messages"]]
+    assert roles == ["system", "user", "assistant", "tool", "assistant"]
+    assert payload["task"] == "do the thing"
+    assert any(m.get("content") == "all done" for m in payload["messages"])
+
+
+def test_resume_session_feeds_saved_history(tmp_path, no_stream, monkeypatch):
+    from coding_agent import agent as agent_mod
+    from coding_agent.agent import resume_session, save_session
+
+    monkeypatch.setattr(agent_mod, "execute_tool", lambda name, args: "canned result")
+
+    # A conversation interrupted after one tool round-trip.
+    partial = [
+        {"role": "system", "content": agent_mod.SYSTEM_PROMPT},
+        {"role": "user", "content": "do it"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "file contents"},
+    ]
+    path = str(tmp_path / "session.json")
+    save_session(path, "do it", partial)
+
+    client = _RecordingClient([_Msg(content="finished after resume")])
+    monkeypatch.setattr(agent_mod, "client", client)
+
+    resume_session(path)
+
+    # The loop fed the four saved messages straight back to the model.
+    assert [m.get("role") for m in client.seen[0]] == ["system", "user", "assistant", "tool"]
+
+
+def test_run_agent_without_session_path_writes_nothing(tmp_path, no_stream, monkeypatch):
+    from coding_agent import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "execute_tool", lambda name, args: "canned result")
+    client = _RecordingClient([_Msg(content="done")])
+    monkeypatch.setattr(agent_mod, "client", client)
+
+    # No session_path: the (no-op) checkpoint must not touch the filesystem.
+    agent_mod.run_agent("do it", session_path=None)
+    assert list(tmp_path.iterdir()) == []

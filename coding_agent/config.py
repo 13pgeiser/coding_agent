@@ -45,9 +45,19 @@ SCRATCHPAD_MAX_CHARS = 6000
 # `FETCH_MAX_BYTES` for the model. Network egress is required.
 FETCH_TIMEOUT = 20
 FETCH_MAX_BYTES = 20_000
+# Retry transient network failures (timeouts, 5xx, connection resets) this many
+# times, with a short exponential backoff. 4xx client errors are never retried
+# (retrying won't fix a bad request).
+NETWORK_MAX_ATTEMPTS = 3
 
 # Structured diagnostics (`diagnostics`). Default cap on returned lines.
 DIAG_MAX_RESULTS = 50
+
+# Session save / restore. When set, `run_agent` checkpoints the conversation to
+# this path after every step and on completion, and `resume_session(path)`
+# continues it. Disabled by default so `make run` writes nothing; enable to
+# recover from interruptions or to continue past the step cap.
+SESSION_PATH: str | None = None
 
 # OpenAI-compatible client.
 client = OpenAI(

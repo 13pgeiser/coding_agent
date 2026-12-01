@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -18,6 +19,7 @@ from coding_agent.config import (
     DIAG_MAX_RESULTS,
     FETCH_MAX_BYTES,
     FETCH_TIMEOUT,
+    NETWORK_MAX_ATTEMPTS,
     SCRATCHPAD_MAX_CHARS,
     SCRATCHPAD_PATH,
     SHELL_TIMEOUT,
@@ -572,6 +574,40 @@ def _parse_ddg_html(html_text: str, limit: int) -> list[str]:
     return results
 
 
+_USER_AGENT = "Mozilla/5.0 (compatible; coding-agent)"
+
+
+class _NetworkError(Exception):
+    """A fetch failed after exhausting all retries."""
+
+
+def _http_get(url: str, *, timeout: int, max_bytes: int) -> tuple[int, str, bytes]:
+    """GET ``url`` with retries on transient failures.
+
+    Returns ``(status, content_type, body_bytes)``. 4xx client errors are
+    surfaced immediately (retrying won't fix them); 5xx responses, timeouts, and
+    connection errors are retried up to ``NETWORK_MAX_ATTEMPTS`` times with a
+    short exponential backoff. Raises ``_NetworkError`` when every attempt
+    fails, so the caller can turn it into a clear, typed tool error.
+    """
+    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    last_exc: BaseException | None = None
+    for attempt in range(1, NETWORK_MAX_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = response.read(max_bytes * 8)
+                return response.status, response.headers.get("Content-Type", ""), data
+        except urllib.error.HTTPError as e:
+            if e.code < 500:  # 4xx: client problem, don't retry.
+                raise _NetworkError(f"HTTP {e.code}: {e.reason}") from e
+            last_exc = e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_exc = e
+        if attempt < NETWORK_MAX_ATTEMPTS:
+            time.sleep(min(0.2 * (2 ** (attempt - 1)), 2.0))
+    raise _NetworkError(f"{type(last_exc).__name__}: {last_exc}")
+
+
 def _fetch(args: dict) -> str:
     """Fetch an http(s) URL and return its text/markdown, bounded in time and size.
 
@@ -587,17 +623,9 @@ def _fetch(args: dict) -> str:
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"unsupported URL scheme {parsed.scheme!r}; only http/https are allowed")
 
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; coding-agent)"})
     try:
-        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
-            data = response.read(FETCH_MAX_BYTES * 8)
-            status = response.status
-            content_type = response.headers.get("Content-Type", "")
-    except urllib.error.HTTPError as e:
-        return f"fetch error (HTTP {e.code}): {e.reason}"
-    except urllib.error.URLError as e:
-        return f"fetch error (network/DNS): {getattr(e, 'reason', e)}"
-    except (TimeoutError, OSError) as e:
+        status, content_type, data = _http_get(url, timeout=FETCH_TIMEOUT, max_bytes=max_bytes)
+    except _NetworkError as e:
         return f"fetch error: {e}"
 
     text = data.decode("utf-8", errors="replace")
@@ -620,14 +648,11 @@ def _web_search(args: dict) -> str:
         raise ValueError("query is required")
 
     url = f"https://html.duckduckgo.com/html/?q={quote(query)}"
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; coding-agent)"})
     try:
-        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
-            html_text = response.read(FETCH_MAX_BYTES * 8).decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        return f"web_search error (HTTP {e.code}): {e.reason}"
-    except (urllib.error.URLError, OSError) as e:
-        return f"web_search error (network/DNS): {getattr(e, 'reason', e)}"
+        _status, _content_type, data = _http_get(url, timeout=FETCH_TIMEOUT, max_bytes=FETCH_MAX_BYTES)
+    except _NetworkError as e:
+        return f"web_search error: {e}"
+    html_text = data.decode("utf-8", errors="replace")
 
     results = _parse_ddg_html(html_text, max_results)
     if not results:
