@@ -3,3 +3,4 @@ rich
 ruff
 ty
 mdformat
+pytest

@@ -1,14 +1,27 @@
 """Tool definitions and their local implementations."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import urllib.error
+import urllib.request
 from datetime import datetime
+from html import unescape
 from typing import Any
+from urllib.parse import quote, urlparse
 
-from coding_agent.config import SHELL_TIMEOUT
+from coding_agent.config import (
+    DIAG_MAX_RESULTS,
+    FETCH_MAX_BYTES,
+    FETCH_TIMEOUT,
+    SCRATCHPAD_MAX_CHARS,
+    SCRATCHPAD_PATH,
+    SHELL_TIMEOUT,
+)
 
 # Directories `search` never descends into.
 SEARCH_IGNORE_DIRS = {
@@ -163,6 +176,94 @@ TOOLS: list[Any] = [
                     "show_hidden": {"type": "boolean", "description": "Include dotfiles (default false)"},
                 },
                 "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "notes",
+            "description": (
+                "Persistent scratchpad for the agent's plan, findings, and 'don't do X again' notes. "
+                "Keeps long-term memory outside the conversation so the plan survives past the context "
+                "window / step budget. Use read to refresh, append to record, reset to clear."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["read", "append", "reset"],
+                        "description": "read returns current notes; append adds an entry; reset replaces all content.",
+                    },
+                    "content": {"type": "string", "description": "Notes to append (append) or store (reset)"},
+                    "path": {"type": "string", "description": "Scratchpad file path (default .agent_scratchpad.md)"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "diagnostics",
+            "description": (
+                "Run a known static checker and return a bounded, structured summary "
+                "('file:line: severity: message'). Actions: ruff (lint), ty (type check), "
+                "pytest (run tests). Reports cleanly when there are no issues."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["ruff", "ty", "pytest"],
+                        "description": "Checker to run",
+                    },
+                    "scope": {
+                        "type": "string",
+                        "description": "Optional file/dir to limit the checker to (default: all)",
+                    },
+                    "max_results": {"type": "integer", "description": "Max lines to return (default 50)"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch",
+            "description": (
+                "Fetch a URL and return its text/Markdown, bounded by a timeout and size cap. "
+                "Use to look up docs or current signatures. Returns clear errors on network/DNS/"
+                "HTTP failure. Needs network egress."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The http(s) URL to fetch"},
+                    "max_bytes": {"type": "integer", "description": "Max text bytes to return (default 20000)"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": (
+                "Lightweight web search (DuckDuckGo HTML), returning up to N 'title — url — snippet' "
+                "results. Best-effort; surface a clear message if it returns nothing."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The search query"},
+                    "max_results": {"type": "integer", "description": "Max results to return (default 5)"},
+                },
+                "required": ["query"],
             },
         },
     },
@@ -401,6 +502,260 @@ def _ls(args: dict) -> str:
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------------- #
+# Memory / scratchpad                                                        #
+# --------------------------------------------------------------------------- #
+def _notes(args: dict) -> str:
+    """Read / append / reset the persistent scratchpad.
+
+    Gives the agent long-term memory outside the conversation so its plan and
+    findings survive past the context window / step budget. The file is read on
+    every append, so restarts never silently duplicate prior entries; an append
+    also refuses to grow past the cap rather than silently truncating.
+    """
+    action = args.get("action", "read")
+    path = args.get("path") or SCRATCHPAD_PATH
+    content = args.get("content", "")
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            existing = handle.read()
+    except FileNotFoundError:
+        existing = ""
+
+    if action == "read":
+        if not existing.strip():
+            return "Scratchpad is empty."
+        return existing.strip()
+
+    if action == "reset":
+        _atomic_write(path, content, backup=False)
+        return f"Scratchpad reset ({len(content)} characters)."
+
+    if action == "append":
+        if not content.strip():
+            raise ValueError("content must not be empty when action is 'append'")
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        entry = f"[{stamp}]\n{content.strip()}"
+        candidate = (existing.rstrip("\n") + "\n---\n" + entry) if existing.strip() else entry
+        if len(candidate) > SCRATCHPAD_MAX_CHARS:
+            raise ValueError(
+                f"scratchpad at {path} is {len(existing)} of {SCRATCHPAD_MAX_CHARS} chars; "
+                "append would overflow — action='read' then action='reset' to consolidate."
+            )
+        _atomic_write(path, candidate, backup=False)
+        return f"Appended {len(content)} chars; scratchpad is now {len(candidate)} chars."
+
+    raise ValueError(f"unknown notes action {action!r}; choose from 'read', 'append', 'reset'")
+
+
+# --------------------------------------------------------------------------- #
+# Web / HTTP fetch                                                             #
+# --------------------------------------------------------------------------- #
+_DDG_TITLE_RE = re.compile(r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
+_DDG_SNIPPET_RE = re.compile(r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
+
+
+def _strip_html(fragment: str) -> str:
+    """Strip tags and unescape a fragment of HTML text."""
+    return unescape(re.sub(r"<[^>]+>", "", fragment)).strip()
+
+
+def _parse_ddg_html(html_text: str, limit: int) -> list[str]:
+    """Parse DuckDuckGo HTML result blocks into 'title — url — snippet' lines."""
+    titles = _DDG_TITLE_RE.findall(html_text)
+    snippets = _DDG_SNIPPET_RE.findall(html_text)
+    results: list[str] = []
+    for i, (href, inner) in enumerate(titles[:limit]):
+        snippet = snippets[i] if i < len(snippets) else ""
+        results.append(f"{i + 1}. {_strip_html(inner)}\n   {href}\n   {_strip_html(snippet)}")
+    return results
+
+
+def _fetch(args: dict) -> str:
+    """Fetch an http(s) URL and return its text/markdown, bounded in time and size.
+
+    stdlib-only (urllib). Returns clear, typed errors on a bad scheme or a
+    network / DNS / HTTP failure so the model can react instead of rubber-stamping.
+    """
+    url = args.get("url", "")
+    max_bytes = int(args.get("max_bytes", FETCH_MAX_BYTES))
+    if not url:
+        raise ValueError("url is required")
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"unsupported URL scheme {parsed.scheme!r}; only http/https are allowed")
+
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; coding-agent)"})
+    try:
+        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
+            data = response.read(FETCH_MAX_BYTES * 8)
+            status = response.status
+            content_type = response.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        return f"fetch error (HTTP {e.code}): {e.reason}"
+    except urllib.error.URLError as e:
+        return f"fetch error (network/DNS): {getattr(e, 'reason', e)}"
+    except (TimeoutError, OSError) as e:
+        return f"fetch error: {e}"
+
+    text = data.decode("utf-8", errors="replace")
+    if len(text) > max_bytes:
+        body = text[:max_bytes] + f"\n... (truncated at {max_bytes} of {len(text)} bytes)"
+    else:
+        body = text
+    return f"HTTP {status} [{content_type}] {len(text)} bytes\n\n{body}"
+
+
+def _web_search(args: dict) -> str:
+    """Lightweight web search over DuckDuckGo's HTML endpoint (best-effort).
+
+    No API key or dependency; returns 'title — url — snippet' lines. Surfaces a
+    clear message if it gets nothing back.
+    """
+    query = args.get("query", "")
+    max_results = int(args.get("max_results", 5))
+    if not query.strip():
+        raise ValueError("query is required")
+
+    url = f"https://html.duckduckgo.com/html/?q={quote(query)}"
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; coding-agent)"})
+    try:
+        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
+            html_text = response.read(FETCH_MAX_BYTES * 8).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return f"web_search error (HTTP {e.code}): {e.reason}"
+    except (urllib.error.URLError, OSError) as e:
+        return f"web_search error (network/DNS): {getattr(e, 'reason', e)}"
+
+    results = _parse_ddg_html(html_text, max_results)
+    if not results:
+        return "web_search: no results (the result page format may have changed)."
+    return "\n".join(results)
+
+
+# --------------------------------------------------------------------------- #
+# Structured diagnostics                                                       #
+# --------------------------------------------------------------------------- #
+def _diag_env() -> dict:
+    """Env for checker subprocesses, with the current interpreter's bin dir on
+    PATH so ruff/ty (installed alongside the agent) are found."""
+    env = dict(os.environ)
+    bin_dir = os.path.dirname(os.path.realpath(sys.executable))
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
+def _cap(lines: list[str], max_results: int) -> str:
+    """Join lines, appending a cap notice when the set was truncated."""
+    if len(lines) > max_results:
+        return "\n".join(lines[:max_results]) + f"\n... (capped at {max_results} lines)"
+    return "\n".join(lines)
+
+
+def _diag_ruff(scope: str | None, max_results: int) -> str:
+    """Run ruff and return a structured, bounded 'file:line: severity: code: message' summary."""
+    cmd = ["ruff", "check", "--output-format", "json"]
+    if scope:
+        cmd.append(scope)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT, env=_diag_env())
+    stdout = (result.stdout or "").strip()
+    if stdout in ("", "[]"):
+        return "ruff: clean (0 issues)"
+
+    try:
+        issues = json.loads(stdout)
+    except json.JSONDecodeError:
+        return "ruff: could not parse output:\n" + (stdout or result.stderr)[:1000]
+
+    lines: list[str] = []
+    seen: set[tuple] = set()
+    for issue in issues:
+        loc = issue.get("location") or {}
+        code = issue.get("code") or issue.get("name") or "?"
+        sev = (issue.get("severity") or "warning").capitalize()
+        message = " ".join((issue.get("message") or "").split())
+        key = (issue.get("filename"), loc.get("row"), code, message)
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"{issue.get('filename', '?')}:{loc.get('row', 0)}:{loc.get('column', 0)}:{sev}:{code}: {message}")
+    return _cap(lines, max_results)
+
+
+def _diag_ty(scope: str | None, max_results: int) -> str:
+    """Run ty and return a structured, bounded 'file:line: severity: rule: message' summary."""
+    cmd = ["ty", "check", "--output-format", "gitlab"]
+    if scope:
+        cmd.append(scope)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT, env=_diag_env())
+    stdout = (result.stdout or "").strip()
+    if stdout in ("", "[]", "No diagnostics found."):
+        return "ty: clean (0 issues)"
+
+    try:
+        issues = json.loads(stdout)
+    except json.JSONDecodeError:
+        return "ty: could not parse output:\n" + (stdout or result.stderr)[:1000]
+
+    lines: list[str] = []
+    seen: set[tuple] = set()
+    for issue in issues:
+        loc = issue.get("location") or {}
+        begin = (loc.get("positions") or {}).get("begin") or {}
+        name = issue.get("check_name") or "?"
+        sev = (issue.get("severity") or "major").capitalize()
+        desc = " ".join((issue.get("description") or "").split())
+        key = (loc.get("path"), begin.get("line"), name, desc)
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"{loc.get('path', '?')}:{begin.get('line', 0)}:{begin.get('column', 0)}:{sev}:{name}: {desc}")
+    return _cap(lines, max_results)
+
+
+def _diag_pytest(scope: str | None, max_results: int) -> str:
+    """Run pytest and return a clean/has-issues verdict plus the summary and failure lines."""
+    cmd = [sys.executable, "-m", "pytest", "-q"]
+    if scope:
+        cmd.append(scope)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT)
+    output = (result.stdout or "") + (result.stderr or "")
+
+    summary = ""
+    for line in output.splitlines()[::-1]:
+        if "passed" in line or "failed" in line:
+            summary = line.strip()
+            break
+
+    has_issues = "failed" in output or "error" in output.lower()
+    prefix = "pytest: clean" if not has_issues else "pytest: has issues"
+    lines = [f"{prefix}: {summary}" if summary else prefix]
+
+    if has_issues:
+        relevant = [
+            line.strip() for line in output.splitlines() if "FAILED" in line or "ERROR" in line or "assert" in line
+        ]
+        lines += relevant
+
+    return _cap(lines, max_results)
+
+
+def _diagnostics(args: dict) -> str:
+    """Run a known checker (ruff / ty / pytest) and return a bounded structured summary."""
+    action = args.get("action", "ruff")
+    if action not in ("ruff", "ty", "pytest"):
+        raise ValueError(f"unknown diagnostics action {action!r}; choose from 'ruff', 'ty', 'pytest'")
+    scope = args.get("scope")
+    max_results = int(args.get("max_results", DIAG_MAX_RESULTS))
+    if action == "ruff":
+        return _diag_ruff(scope, max_results)
+    if action == "ty":
+        return _diag_ty(scope, max_results)
+    return _diag_pytest(scope, max_results)
+
+
 def execute_tool(name: str, args: dict) -> str:
     """Run a tool locally and return its output as text."""
     try:
@@ -422,6 +777,14 @@ def execute_tool(name: str, args: dict) -> str:
             return _git(args)
         elif name == "ls":
             return _ls(args)
+        elif name == "notes":
+            return _notes(args)
+        elif name == "diagnostics":
+            return _diagnostics(args)
+        elif name == "fetch":
+            return _fetch(args)
+        elif name == "web_search":
+            return _web_search(args)
         return f"Unknown tool: {name}"
     except Exception as e:
         return f"Error executing {name}: {str(e)}"

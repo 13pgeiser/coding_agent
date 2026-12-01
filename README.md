@@ -8,8 +8,9 @@ The agent reads, writes, and runs shell commands to complete a task end-to-end
 
 ## How it works
 
-1. The `coding_agent` package defines seven tools for the model: `run_shell`,
-   `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`.
+1. The `coding_agent` package defines nine tools for the model: `run_shell`,
+   `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`, `notes`,
+   `fetch` (+ `web_search`), and `diagnostics`.
 2. It sends the task + tool definitions to an OpenAI-compatible endpoint.
 3. The model calls a tool, `main.py` runs it locally, feeds the output back,
    and repeats — up to `max_steps` (default 10).
@@ -48,9 +49,10 @@ make test
 ```
 
 Tests live in `tests/` and cover `coding_agent/tools.py` (every tool:
-`run_shell`, `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`) and
-`coding_agent/agent.py` (the pure tool-call helpers). Git and shell tests create
-throwaway worktrees in a temp dir so the repo under test is never modified.
+`run_shell`, `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`,
+`notes`, `fetch`/`web_search`, `diagnostics`) and `coding_agent/agent.py` (the
+pure tool-call helpers). Git and shell tests create throwaway worktrees in a
+temp dir so the repo under test is never modified.
 
 Clean up temporary files (the venv and caches):
 
@@ -80,6 +82,10 @@ make mrproper
 | `search` | Regex search across files → `path:line: match` (bounded) |
 | `git` | Structured git ops: status, diff, stash, restore_stash |
 | `ls` | Bounded, indented directory listing (dotfiles hidden by default) |
+| `notes` | Persistent scratchpad — read/append/reset notes outside the context window (plan & findings) |
+| `diagnostics` | Bounded, structured ruff/ty/pytest summaries → `file:line: severity: rule: message` |
+| `fetch` | Fetch an http(s) URL (timeout, byte cap, retries) → text/markdown |
+| `web_search` | Lightweight web search (DuckDuckGo HTML) → title / url / snippet |
 
 ## Layout
 
@@ -92,5 +98,5 @@ make mrproper
 - `Makefile` — `make run` (bootstrap venv + run), `make check` (format + lint +
   type-check), and `make mrproper` (delete venv and temp files).
 - `ruff.toml` — ruff config (line length 120, rules E/F/I).
-- `requirements.txt` — dependencies (`openai`, `rich` for output, plus `ruff` and `ty` dev tools).
+- `requirements.txt` — dependencies (`openai`, `rich` for output, plus the `ruff`, `ty`, `mdformat`, and `pytest` dev/test tools).
 - `AGENTS.md` — notes for future agents working in this repo.

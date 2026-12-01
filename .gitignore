@@ -19,6 +19,9 @@ run.log
 *.bak
 *.tmp
 
+# Agent memory / scratchpad (created by the `notes` tool)
+.agent_scratchpad.md
+
 # OpenCode / editor
 .opencode/
 .idea/

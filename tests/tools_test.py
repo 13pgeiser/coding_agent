@@ -389,3 +389,190 @@ def test_execute_tool_unknown_tool():
 def test_execute_tool_run_shell_missing_command():
     result = execute_tool("run_shell", {})
     assert "Error executing run_shell" in result
+
+
+# --------------------------------------------------------------------------- #
+# notes (memory / scratchpad)                                                  #
+# --------------------------------------------------------------------------- #
+def test_notes_read_empty_when_absent(tmp_path):
+    result = execute_tool("notes", {"action": "read", "path": str(tmp_path / "missing.md")})
+    assert "empty" in result
+
+
+def test_notes_append_and_read(tmp_path):
+    path = str(tmp_path / "notes.md")
+    execute_tool("notes", {"action": "append", "content": "Plan: do X", "path": path})
+    result = execute_tool("notes", {"action": "read", "path": path})
+    assert "Plan: do X" in result
+    # Entries are timestamped so restarts stay identifiable.
+    assert "[" in result
+
+
+def test_notes_append_reports_size(tmp_path):
+    path = str(tmp_path / "notes.md")
+    first = execute_tool("notes", {"action": "append", "content": "alpha", "path": path})
+    assert "Appended 5 chars; scratchpad is now" in first
+    second = execute_tool("notes", {"action": "append", "content": "beta", "path": path})
+    assert "Appended 4 chars; scratchpad is now" in second
+    # The total grows on each append.
+    size_first = int(first.split("now ")[1].split(" ")[0])
+    size_second = int(second.split("now ")[1].split(" ")[0])
+    assert size_second > size_first
+
+
+def test_notes_reset_replaces_all(tmp_path):
+    path = str(tmp_path / "notes.md")
+    execute_tool("notes", {"action": "append", "content": "old", "path": path})
+    execute_tool("notes", {"action": "reset", "content": "new", "path": path})
+    result = execute_tool("notes", {"action": "read", "path": path})
+    assert "new" in result and "old" not in result
+
+
+def test_notes_append_refuses_overflow(tmp_path):
+    path = str(tmp_path / "big.md")
+    result = execute_tool("notes", {"action": "append", "content": "y" * 7000, "path": path})
+    assert "overflow" in result
+    # Nothing was written on the refused call.
+    assert not (tmp_path / "big.md").exists()
+
+
+def test_notes_empty_append_errors(tmp_path):
+    result = execute_tool("notes", {"action": "append", "content": "   ", "path": str(tmp_path / "n.md")})
+    assert "empty" in result
+
+
+def test_notes_unknown_action(tmp_path):
+    result = execute_tool("notes", {"action": "explode", "path": str(tmp_path / "n.md")})
+    assert "unknown notes action" in result
+
+
+# --------------------------------------------------------------------------- #
+# fetch / web_search                                                           #
+# --------------------------------------------------------------------------- #
+def test_fetch_rejects_non_http_scheme():
+    assert "unsupported URL scheme" in execute_tool("fetch", {"url": "ftp://example.com/x"})
+    assert "unsupported URL scheme" in execute_tool("fetch", {"url": "file:///etc/hostname"})
+
+
+def test_fetch_rejects_missing_url():
+    assert "url is required" in execute_tool("fetch", {})
+
+
+def test_fetch_unreachable_returns_error():
+    # Port 1 has nothing listening; the failure is surfaced, not raised.
+    result = execute_tool("fetch", {"url": "http://127.0.0.1:1/nope"})
+    assert result.startswith("fetch error")
+
+
+@pytest.fixture()
+def local_server(tmp_path):
+    """A local HTTP server serving tmp_path on an ephemeral port."""
+    import http.server
+    import socketserver
+    import threading
+
+    class _Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(tmp_path), **kwargs)
+
+        def log_message(self, *args):  # silence per-request logging
+            pass
+
+    with socketserver.TCPServer(("127.0.0.1", 0), _Handler) as httpd:
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            httpd.shutdown()
+            thread.join()
+
+
+def test_fetch_returns_body_and_status(local_server, tmp_path):
+    (tmp_path / "hello.txt").write_text("hello from the local server")
+    result = execute_tool("fetch", {"url": f"{local_server}/hello.txt"})
+    assert result.startswith("HTTP 200")
+    assert "hello from the local server" in result
+
+
+def test_fetch_caps_max_bytes(local_server, tmp_path):
+    (tmp_path / "big.txt").write_text("x" * 5000)
+    result = execute_tool("fetch", {"url": f"{local_server}/big.txt", "max_bytes": 100})
+    assert "truncated at 100" in result
+
+
+def test_parse_ddg_html_shapes_results():
+    html = (
+        '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fp">Example Title</a>'
+        '<a class="result__snippet" href="#">A short snippet about the example page.</a>'
+    )
+    lines = tools._parse_ddg_html(html, 5)
+    assert len(lines) == 1
+    assert "Example Title" in lines[0]
+    assert "example.com" in lines[0]  # captured from the redirect href
+    assert "A short snippet" in lines[0]
+
+
+def test_web_search_returns_formatted_or_honest_error():
+    # Deterministic against a local server, or an honest error if there's no
+    # network egress — the point is it never silently lies about results.
+    result = execute_tool("web_search", {"query": "python language"})
+    assert isinstance(result, str) and result
+    assert result.splitlines()[0].startswith(("1.", "web_search"))
+
+
+def test_web_search_rejects_empty_query():
+    assert "query is required" in execute_tool("web_search", {"query": "   "})
+
+
+# --------------------------------------------------------------------------- #
+# diagnostics (structured ruff / ty / pytest)                                  #
+# --------------------------------------------------------------------------- #
+def _workspace(tmp_path, monkeypatch):
+    """Run checkers against a throwaway dir, never the repo under test."""
+    monkeypatch.chdir(tmp_path)
+    return str(tmp_path)
+
+
+def test_diagnostics_ruff_clean(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    (tmp_path / "ok.py").write_text("x = 1\n")
+    assert execute_tool("diagnostics", {"action": "ruff"}).startswith("ruff: clean")
+
+
+def test_diagnostics_ruff_reports_issues(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    (tmp_path / "bad.py").write_text("def f():\n    return\nx =\n")  # syntax error
+    result = execute_tool("diagnostics", {"action": "ruff"})
+    assert "invalid-syntax" in result
+
+
+def test_diagnostics_ty_clean(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    (tmp_path / "ok.py").write_text("x = 1\nprint(x)\n")
+    assert execute_tool("diagnostics", {"action": "ty"}).startswith("ty: clean")
+
+
+def test_diagnostics_ty_reports_issues(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    (tmp_path / "bad.py").write_text('value: int = "not an int"\nprint(value)\n')
+    assert "invalid-assignment" in execute_tool("diagnostics", {"action": "ty"})
+
+
+def test_diagnostics_pytest_clean(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    (tmp_path / "test_ok.py").write_text("def test_pass():\n    assert 1 + 1 == 2\n")
+    result = execute_tool("diagnostics", {"action": "pytest"})
+    assert "pytest: clean" in result and "passed" in result
+
+
+def test_diagnostics_pytest_reports_failures(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    (tmp_path / "test_bad.py").write_text("def test_fail():\n    assert False\n")
+    result = execute_tool("diagnostics", {"action": "pytest"})
+    assert "pytest: has issues" in result and "assert" in result.lower()
+
+
+def test_diagnostics_unknown_action():
+    assert "unknown diagnostics action" in execute_tool("diagnostics", {"action": "flake8"})

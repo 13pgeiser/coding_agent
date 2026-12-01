@@ -29,7 +29,7 @@ at. Bring up your own server there
 
 - The task is **hardcoded** in `main.py` `__main__` as the `prompt` variable.
   Edit that variable to change what the agent does; there is no CLI argument.
-- The agent has seven tools: `run_shell` (bash, `SHELL_TIMEOUT` = 240s), `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`. See `tool_implementation.md` for behavior and robustness notes.
+- The agent has nine tools: `run_shell` (bash, `SHELL_TIMEOUT` = 240s), `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`, `notes` (scratchpad), `fetch` + `web_search` (HTTP/web), `diagnostics` (structured ruff/ty/pytest). See `tool_implementation.md` for behavior and robustness notes.
 - Loop is capped at `max_steps` (= 10); stop when the model stops requesting tools.
 - Tunables (`max_steps`, `SHELL_TIMEOUT`, `SYSTEM_PROMPT`) live in `coding_agent/config.py`.
 

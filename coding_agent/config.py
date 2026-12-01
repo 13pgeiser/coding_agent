@@ -31,6 +31,24 @@ STREAM = True
 # Timeout (seconds) for run_shell.
 SHELL_TIMEOUT = 240
 
+# --- Tool tunables -----------------------------------------------------------
+
+# Memory / scratchpad (`notes`). A single small markdown file the agent can
+# read/append/reset to hold its plan and findings outside the conversation, so
+# they survive past the context window / step budget. It lives in the working
+# directory (gitignored) and is skipped by `search`/`ls` (dotfiles).
+SCRATCHPAD_PATH = ".agent_scratchpad.md"
+SCRATCHPAD_MAX_CHARS = 6000
+
+# Web / HTTP fetch (`fetch`, `web_search`). stdlib-only (urllib), so no extra
+# dependency. Bounded by a timeout and a hard byte cap; results are sliced to
+# `FETCH_MAX_BYTES` for the model. Network egress is required.
+FETCH_TIMEOUT = 20
+FETCH_MAX_BYTES = 20_000
+
+# Structured diagnostics (`diagnostics`). Default cap on returned lines.
+DIAG_MAX_RESULTS = 50
+
 # OpenAI-compatible client.
 client = OpenAI(
     base_url=BASE_URL,
