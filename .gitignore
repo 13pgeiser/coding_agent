@@ -15,6 +15,10 @@ fib.py
 test_fib.py
 run.log
 
+# Tool backups (created by `edit_file`'s safety backup)
+*.bak
+*.tmp
+
 # OpenCode / editor
 .opencode/
 .idea/

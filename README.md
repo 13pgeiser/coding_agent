@@ -8,7 +8,8 @@ The agent reads, writes, and runs shell commands to complete a task end-to-end
 
 ## How it works
 
-1. The `coding_agent` package defines three tools for the model: `run_shell`, `write_file`, `read_file`.
+1. The `coding_agent` package defines seven tools for the model: `run_shell`,
+   `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`.
 2. It sends the task + tool definitions to an OpenAI-compatible endpoint.
 3. The model calls a tool, `main.py` runs it locally, feeds the output back,
    and repeats — up to `max_steps` (default 10).
@@ -61,8 +62,12 @@ make mrproper
 | Tool | Behavior |
 |--------------|------------------------------------------------------|
 | `run_shell` | Runs a bash command (240s timeout) |
-| `write_file` | Writes/overwrites a file with the given content |
 | `read_file` | Reads a file's contents |
+| `write_file` | Writes/overwrites a file with the given content |
+| `edit_file` | Replaces an exact snippet (or line range) in a file, atomically |
+| `search` | Regex search across files → `path:line: match` (bounded) |
+| `git` | Structured git ops: status, diff, stash, restore_stash |
+| `ls` | Bounded, indented directory listing (dotfiles hidden by default) |
 
 ## Layout
 
