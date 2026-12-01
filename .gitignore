@@ -10,6 +10,11 @@ venv/
 .coverage
 htmlcov/
 
+# Demo task outputs (created by `make run`)
+fib.py
+test_fib.py
+run.log
+
 # OpenCode / editor
 .opencode/
 .idea/
