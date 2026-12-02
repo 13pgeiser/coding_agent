@@ -8,7 +8,7 @@ The agent reads, writes, and runs shell commands to complete a task end-to-end
 
 ## How it works
 
-1. The `coding_agent` package defines nine tools for the model: `run_shell`,
+1. The `coding_agent` package defines eleven tools for the model: `run_shell`,
    `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`, `notes`,
    `fetch` (+ `web_search`), and `diagnostics`.
 2. It sends the task + tool definitions to an OpenAI-compatible endpoint.

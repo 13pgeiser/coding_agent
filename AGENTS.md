@@ -1,59 +1,76 @@
 # AGENTS.md
 
-Local LLM-driven coding agent built as a hand-rolled OpenAI tool-calling loop.
+Local LLM-driven coding agent: a hand-rolled OpenAI tool-calling loop that talks
+to a local model server instead of a paid API.
 
-## Run
-
-```bash
-make run       # creates venv, installs requirements, starts the interactive agent
-make demo      # runs the demo task once and exits (quick smoke test)
-```
-
-`make run` launches a REPL (`coding_agent/interactive.py`) that resumes any
-existing session and lets you hand the agent new tasks in one conversation. It
-stops on Ctrl-c (saving state) and understands `/compact`, `/clear`, and `/quit`.
-`make demo` bypasses the REPL and runs the demo task once, fresh. Resume is
-enabled by default (`SESSION_PATH` in `coding_agent/config.py` defaults to
-`.agent_session.json`, gitignored); set it to `None` to disable persistence.
-
-Manual setup (same effect as `make run`):
+## Commands
 
 ```bash
-python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
-./venv/bin/python main.py
+make run          # bootstrap venv, then start the interactive agent (resume-always)
+make demo         # bootstrap venv, run the fixed fib task once, fresh (smoke test)
+make check        # DEFAULT TARGET: mdformat on *.md + ruff (format/lint) + ty (type-check)
+make test         # run the unit tests (no LLM proxy required)
+make mrproper     # delete the venv and caches
 ```
 
-Runtime dependencies are `openai` (the LLM client) and `rich` (terminal output); `ruff` and `ty` are dev tools. All are listed in `requirements.txt`.
+- `make` with no target runs **checks**, not the agent (`.DEFAULT_GOAL := check`).
+- `make test` needs no proxy: the tests exercise the tools and loop helpers directly.
 
 ## Prerequisites (the thing that breaks)
 
-The agent loop calls a **local LLM proxy**, not a real API. It must be running
-and reachable at `http://localhost:9931/v1` before `main.py` runs. The endpoint
-is `BASE_URL` in `coding_agent/config.py`; there is no other endpoint to point it
-at. Bring up your own server there
-(e.g. an OpenAI-compatible server such as vLLM / llama.cpp / text-generation-inference).
+- The agent calls a **local LLM proxy**, not a paid API. It must be running at
+  `http://localhost:9931/v1` before `main.py` runs (`BASE_URL` in
+  `coding_agent/config.py`; there is no other endpoint). Any OpenAI-compatible
+  server works (vLLM, llama.cpp, text-generation-inference).
+- The proxy must support **SSE streaming** — `STREAM=True` by default so the
+  model's reasoning streams live. A proxy without SSE streaming will break.
+- `ty` resolves imports against the ambient environment; `make check` points it
+  at the venv via `VIRTUAL_ENV`. Don't run `ty` manually without the venv.
 
-## Task / behavior
+## Run / resume behavior
 
-- The demo task is **hardcoded** in `main.py` (`DEMO_TASK`, used by `make demo`).
-  With `make run` the task is whatever you type at the prompt, so there is
-  nothing to hard-code unless you want a different demo. `main.py` takes a
-  `--demo` flag to run the fixed task non-interactively.
-- The agent has nine tools: `run_shell` (bash, `SHELL_TIMEOUT` = 240s), `read_file`, `write_file`, `edit_file`, `search`, `git`, `ls`, `notes` (scratchpad), `fetch` + `web_search` (HTTP/web), `diagnostics` (structured ruff/ty/pytest). See `tool_implementation.md` for behavior and robustness notes.
-- Loop is capped at `max_steps` (= 10); stop when the model stops requesting tools.
-- Tunables (`max_steps`, `SHELL_TIMEOUT`, `SYSTEM_PROMPT`) live in `coding_agent/config.py`.
+- `make run` **resumes the latest session by default**: `SESSION_PATH` in
+  `config.py` defaults to `.agent_session.json` (gitignored). Restart and it
+  continues the interrupted task; only `make demo` starts fresh (no session file
+  left behind). Set `SESSION_PATH = None` to disable persistence.
+- On resume a `<resume-session>` directive names the original task, so a bare
+  `continue` doesn't make the model re-read the repo.
+- REPL commands (`interactive.py`): `/compact` (force compaction now),
+  `/clear` (wipe history + delete session), `/quit` (save & exit). Ctrl-c
+  mid-run saves state and returns to the prompt.
 
-## Structure
+## The task
 
-- `coding_agent/` — the package: everything except the entry point.
-  - `config.py` — OpenAI client, endpoint (`BASE_URL`), `MODEL`, and agent
-    constants (`SYSTEM_PROMPT`, `max_steps`, `run_shell` timeout, `SESSION_PATH`).
-  - `tools.py` — tool definitions and the local tool implementations.
-  - `agent.py` — the agent loop (`run_agent`), compaction, session save/restore.
-  - `interactive.py` — the REPL driver (`run_interactive`) wrapping the loop.
-- `main.py` — thin entry point: dispatches `make demo` (`--demo`) vs the
-  interactive REPL (`make run`, resume-always).
-- `tests/` — unit tests for `coding_agent/tools.py` and `coding_agent/agent.py`
-  (run with `make test`; they need no LLM proxy).
-- `Makefile` — `make run` (bootstrap venv + run), `make check` (format + lint +
-  type-check), `make mrproper` (delete venv and temp files).
+- `make demo` runs the **hardcoded** `DEMO_TASK` in `main.py`. With `make run`
+  the task is whatever you type at the prompt — nothing to hard-code unless you
+  want a different demo.
+- The loop is capped at `MAX_STEPS` (100) in `config.py`; it stops when the
+  model stops requesting tools.
+
+## Architecture
+
+- `coding_agent/` — the package.
+  - `config.py` — OpenAI client, `BASE_URL`, `MODEL`, and tunables
+    (`MAX_STEPS`, `SHELL_TIMEOUT`, `STREAM`, `REASONING_EFFORT`, `SESSION_PATH`,
+    compaction / context-window knobs).
+  - `tools.py` — the 11 tool definitions (`TOOLS`) and their local implementations.
+  - `agent.py` — the loop (`run_agent`), compaction (`force_compaction`), and
+    session save/restore (`resume_session`, `resume_directive`).
+  - `context.py` — token counting + context-window resolution (pure helpers).
+  - `interactive.py` — the REPL driver (`run_interactive`).
+- `main.py` — thin entry point: `--demo` (one task, fresh) vs the REPL
+  (resume-always).
+
+## Gotchas
+
+- `edit_file` **fails loudly** if `old_string` is missing or occurs more than
+  once, and writes a `.bak` backup — it won't silently edit the wrong spot.
+- `search` skips dotfiles and ignored dirs (`.git`, `.venv`, `node_modules`,
+  …) by default and caps at 100 results; `ls` hides dotfiles by default.
+- Context auto-compacts when the running token count reaches
+  `MAX_CONTEXT - COMPACTION_MARGIN` (`MAX_CONTEXT` defaults to `None`, so the
+  window is discovered from the proxy, falling back to 64k).
+- Token counting is best-effort: it falls back to a byte estimate when
+  `tiktoken` is missing, so the agent still runs without it.
+
+See `README.md` for the full tool table.
