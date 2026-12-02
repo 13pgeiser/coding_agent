@@ -132,7 +132,12 @@ def test_run_interactive_resumes_existing_session(tmp_path, monkeypatch):
 
     assert len(seen) == 1
     resumed = seen[0]
-    assert resumed[0] == {"role": "user", "content": "resumable task"}  # resumed, not a fresh [system]
+    # A resume directive is prepended (names the original task), the saved
+    # history follows, and the new turn is appended last.
+    assert resumed[0]["role"] == "system"
+    assert resumed[0]["content"].startswith("<resume-session>")
+    assert "resumable task" in resumed[0]["content"]
+    assert resumed[1] == {"role": "user", "content": "resumable task"}  # resumed, not a fresh [system]
     assert resumed[-1] == {"role": "user", "content": "continue work"}  # new turn appended
 
 

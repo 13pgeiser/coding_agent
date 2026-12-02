@@ -261,8 +261,38 @@ def test_resume_session_feeds_saved_history(tmp_path, no_stream, monkeypatch):
 
     resume_session(path)
 
-    # The loop fed the four saved messages straight back to the model.
-    assert [m.get("role") for m in client.seen[0]] == ["system", "user", "assistant", "tool"]
+    # The saved history is fed back to the model, with a resume directive
+    # prepended so the model knows it is *continuing* (pointing at the original
+    # task) rather than re-inspecting the repo. That directive is the first,
+    # second system message; the original prompt, user, assistant, and tool
+    # follow in order.
+    seen_roles = [m.get("role") for m in client.seen[0]]
+    assert seen_roles == ["system", "system", "user", "assistant", "tool"]
+    anchor = client.seen[0][0]
+    assert anchor["content"].startswith("<resume-session>")
+    assert "do it" in anchor["content"]  # the directive names the original task
+
+
+def test_apply_resume_anchor_is_idempotent():
+    from coding_agent.agent import apply_resume_anchor
+
+    messages = [{"role": "system", "content": "prompt"}, {"role": "user", "content": "x"}]
+    apply_resume_anchor(messages, "the task")
+    # Prepend once: the anchor is the new first message, original prompt shifts.
+    assert messages[0]["content"].startswith("<resume-session>")
+    assert "the task" in messages[0]["content"]
+    assert messages[1] == {"role": "system", "content": "prompt"}
+
+    # A second pass must not stack a second directive.
+    apply_resume_anchor(messages, "the task")
+    assert [m["role"] for m in messages] == ["system", "system", "user"]
+    assert sum(1 for m in messages if m["content"].startswith("<resume-session>")) == 1
+
+    # Empty task or already-anchored history: no change.
+    before = list(messages)
+    apply_resume_anchor(messages, "")
+    apply_resume_anchor(list(messages), "y")
+    assert messages == before
 
 
 def test_run_agent_without_session_path_writes_nothing(tmp_path, no_stream, monkeypatch):

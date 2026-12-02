@@ -27,6 +27,11 @@ console = Console()
 # a single tool call can't flood the terminal.
 _MAX_ARG_CHARS = 500
 
+# A resumed session's newest user turn is often just "continue", which gives the
+# model nothing to point at. This marker prefixes the resume directive so a
+# re-resume can detect and skip an already‑inserted one (idempotent).
+_RESUME_DIRECTIVE_PREFIX = "<resume-session>"
+
 
 def _collapse(value: str) -> str:
     """Truncate long strings so big tool arguments stay readable."""
@@ -246,6 +251,44 @@ def _message_to_dict(msg: Any) -> dict:
     return entry
 
 
+def resume_directive(original_task: str) -> dict:
+    """A system message telling the model it is continuing an interrupted task.
+
+    Prepending this to a resumed conversation (where the newest user turn is
+    typically just ``"continue"``) points the model at the original task and
+    steers it to build on the existing history instead of re‑inspecting the
+    repository from scratch.
+    """
+    return {
+        "role": "system",
+        "content": (
+            f"{_RESUME_DIRECTIVE_PREFIX} This is a resumed session. "
+            f"The original task was: {original_task}. You were interrupted "
+            f"earlier; build on the history already in this conversation and "
+            f"continue until the task is fully verified. Do not re-read the "
+            f"repository from scratch."
+        ),
+    }
+
+
+def apply_resume_anchor(messages: list[Any], original_task: str) -> None:
+    """Prepend :func:`resume_directive` once, so a resume is self‑explaining.
+
+    Mutates ``messages`` in place. A no-op when ``original_task`` is empty or an
+    anchor is already present (so re‑resumes don't stack directives).
+    """
+    if not original_task:
+        return
+    if any(
+        isinstance(message, dict)
+        and message.get("role") == "system"
+        and str(message.get("content") or "").startswith(_RESUME_DIRECTIVE_PREFIX)
+        for message in messages
+    ):
+        return
+    messages.insert(0, resume_directive(original_task))
+
+
 def save_session(path: str, task: str, messages: list[Any]) -> str:
     """Persist the conversation to ``path`` so a run can be resumed later."""
     payload = {"task": task, "messages": [_message_to_dict(m) for m in messages]}
@@ -266,7 +309,9 @@ def load_session(path: str) -> dict[str, Any]:
 def resume_session(path: str, max_steps: int = MAX_STEPS) -> None:
     """Resume a conversation previously saved by :func:`save_session`."""
     payload = load_session(path)
-    run_agent(max_steps=max_steps, session_path=path, initial_messages=payload["messages"])
+    messages = payload["messages"]
+    apply_resume_anchor(messages, payload.get("task") or "")
+    run_agent(max_steps=max_steps, session_path=path, initial_messages=messages)
 
 
 def run_agent(

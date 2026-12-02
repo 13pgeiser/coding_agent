@@ -11,7 +11,7 @@ import os
 from rich.console import Console
 
 from coding_agent import context
-from coding_agent.agent import force_compaction, load_session, run_agent, save_session
+from coding_agent.agent import apply_resume_anchor, force_compaction, load_session, run_agent, save_session
 from coding_agent.config import SESSION_PATH, SYSTEM_PROMPT
 
 console = Console()
@@ -123,6 +123,9 @@ def run_interactive() -> None:
     if path and os.path.exists(path):
         payload = load_session(path)
         messages = payload["messages"]
+        # Point the model at the original task so a bare "continue" doesn't make
+        # it re-inspect the repo (see agent.apply_resume_anchor).
+        apply_resume_anchor(messages, payload.get("task") or "")
         console.print(f"[bold]Resuming:[/] {payload.get('task', '')}\n")
     else:
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
