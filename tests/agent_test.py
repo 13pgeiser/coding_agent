@@ -83,7 +83,7 @@ class _ToolCall:
 class _SdkMsg:
     """Stand-in for a non-streaming SDK `message` object."""
 
-    def __init__(self, tool_calls: list[_ToolCall]):
+    def __init__(self, tool_calls: list[_ToolCall] | None):
         self.tool_calls = tool_calls
 
 
@@ -428,9 +428,11 @@ def test_force_compaction_mutates_in_place_and_returns_counts():
         seen.append(_history)
         return "a concise summary"
 
-    before, after = force_compaction(history, summarise=summarise)
+    counts = force_compaction(history, summarise=summarise)
+    assert counts is not None
+    before, after = counts
 
-    assert before is not None and after is not None
+    assert before > after  # summarising shrank the conversation
     assert before > after  # summarising shrank the conversation
     assert seen  # the summariser was invoked
     # Mutated in place: the oldest slice is now a single system summary.
@@ -464,4 +466,3 @@ def test_resume_label_uses_last_user_turn(tmp_path, no_stream, monkeypatch, caps
     out = capsys.readouterr().out
     assert "second task" in out  # the most recent turn is the resume label
     assert "first task" not in out  # never the older turn
-

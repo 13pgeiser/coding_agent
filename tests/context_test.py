@@ -12,6 +12,7 @@ import pytest
 
 from coding_agent import config, context
 
+
 # --------------------------------------------------------------------------- #
 # Fake encodings / clients                                                     #
 # --------------------------------------------------------------------------- #
@@ -283,7 +284,15 @@ class _UsageResponse:
     def __init__(self, message, prompt_tokens=90_000, completion_tokens=1_000):
         self.choices = [type("C", (), {"message": message})()]
         self.model = "local"
-        self.usage = type("U", (), {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens})()
+        self.usage = type(
+            "U",
+            (),
+            {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        )()
 
 
 class _UsageCreate:
@@ -427,9 +436,6 @@ def test_context_count_grows_without_usage(tmp_path, no_stream, monkeypatch, cap
 
     agent_mod.run_agent("do the thing")
 
-    counts = [
-        int(m.replace(",", ""))
-        for m in re.findall(r"context:\s*([\d,]+)", capsys.readouterr().out)
-    ]
+    counts = [int(m.replace(",", "")) for m in re.findall(r"context:\s*([\d,]+)", capsys.readouterr().out)]
     assert len(counts) >= 3  # three steps printed a context line
     assert counts[0] < counts[-1]  # the count rose as the conversation grew

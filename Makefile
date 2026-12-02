@@ -29,10 +29,10 @@ bootstrap:
 # scripts left to format or lint, so Docker is no longer required.
 check: bootstrap
 	$(PYTHON) -m mdformat --number $(wildcard *.md)
-	$(PYTHON) -m ruff format coding_agent
-	$(PYTHON) -m ruff check coding_agent
+	$(PYTHON) -m ruff format coding_agent tests
+	$(PYTHON) -m ruff check coding_agent tests
 	# ty resolves imports against the ambient environment, so point it at the venv.
-	VIRTUAL_ENV=$(CURDIR)/$(VENV) $(PYTHON) -m ty check coding_agent
+	VIRTUAL_ENV=$(CURDIR)/$(VENV) $(PYTHON) -m ty check coding_agent tests
 
 # Run the unit tests (no LLM proxy required).
 test: bootstrap

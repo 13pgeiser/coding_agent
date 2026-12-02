@@ -577,7 +577,7 @@ def local_server(tmp_path):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(tmp_path), **kwargs)
 
-        def log_message(self, *args):  # silence per-request logging
+        def log_message(self, format, *args):  # silence per-request logging
             pass
 
     with socketserver.TCPServer(("127.0.0.1", 0), _Handler) as httpd:
@@ -652,7 +652,7 @@ class _FlakyHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(self.body)
 
-    def log_message(self, *args):  # silence per-request logging
+    def log_message(self, format, *args):  # silence per-request logging
         pass
 
 

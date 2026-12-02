@@ -135,7 +135,7 @@ def test_work_after_clear_becomes_resumable(tmp_path, monkeypatch):
     assert not os.path.exists(path)
     driver.messages.append({"role": "user", "content": "new task"})
     driver._run_task("new task")  # append + stubbed run_agent (path still set)
-    driver._checkpoint()          # the exit safety-net save
+    driver._checkpoint()  # the exit safety-net save
 
     assert os.path.exists(path)  # new work re-created the session file
     payload = load_session(path)
