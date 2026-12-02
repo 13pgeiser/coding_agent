@@ -22,6 +22,9 @@ run.log
 # Agent memory / scratchpad (created by the `notes` tool)
 .agent_scratchpad.md
 
+# Latest session file (created by the session save/restore mechanism)
+.agent_session.json
+
 # OpenCode / editor
 .opencode/
 .idea/

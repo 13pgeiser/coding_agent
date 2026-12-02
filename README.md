@@ -47,10 +47,12 @@ be resumed.
 - Ctrl-c mid-run stops just that turn (state is saved) and returns to the
   prompt; Ctrl-c at the prompt exits.
 
-The conversation is resumable because each turn continues the same in-memory
-history and is saved to disk. To enable this, set `SESSION_PATH` in
-`coding_agent/config.py` to a writable path; it defaults to `None`, which means
-`make run` writes nothing (and there is nothing to resume).
+The conversation is resumable: it is checkpointed to a session file after each
+step, so `/quit` + restart continues where you left off. `SESSION_PATH` in
+`coding_agent/config.py` defaults to `.agent_session.json` (gitignored); set it
+to `None` to disable persistence. On resume a `<resume-session>` directive
+names the original task, so a bare `continue` doesn't make the agent re-read
+the repo from scratch.
 
 ## Checks
 

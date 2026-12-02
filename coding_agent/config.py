@@ -55,9 +55,10 @@ DIAG_MAX_RESULTS = 50
 
 # Session save / restore. When set, `run_agent` checkpoints the conversation to
 # this path after every step and on completion, and `resume_session(path)`
-# continues it. Disabled by default so `make run` writes nothing; enable to
-# recover from interruptions or to continue past the step cap.
-SESSION_PATH: str | None = None
+# continues it. A single shared file holds the latest session (overwrite each
+# run), and it is gitignored so the shared session never gets committed. Enabled
+# by default so `make run` / `quit` + restart resumes where you left off.
+SESSION_PATH: str = ".agent_session.json"
 
 # --- Compaction / context window -------------------------------------------
 # The running conversation is counted in tokens (see coding_agent/context.py).

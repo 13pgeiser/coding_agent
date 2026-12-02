@@ -12,9 +12,9 @@ make demo      # runs the demo task once and exits (quick smoke test)
 `make run` launches a REPL (`coding_agent/interactive.py`) that resumes any
 existing session and lets you hand the agent new tasks in one conversation. It
 stops on Ctrl-c (saving state) and understands `/compact`, `/clear`, and `/quit`.
-`make demo` bypasses the REPL and runs the demo task once, fresh. Set
-`SESSION_PATH` in `coding_agent/config.py` to enable the resume-on-disk behavior
-(it defaults to `None`, i.e. nothing is persisted).
+`make demo` bypasses the REPL and runs the demo task once, fresh. Resume is
+enabled by default (`SESSION_PATH` in `coding_agent/config.py` defaults to
+`.agent_session.json`, gitignored); set it to `None` to disable persistence.
 
 Manual setup (same effect as `make run`):
 
