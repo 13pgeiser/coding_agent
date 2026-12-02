@@ -14,7 +14,12 @@ from rich.console import Console
 
 from coding_agent import context
 from coding_agent.agent import apply_resume_anchor, force_compaction, load_session, run_agent, save_session
-from coding_agent.config import INPUT_IDLE_TIMEOUT, SESSION_PATH, SYSTEM_PROMPT
+from coding_agent.config import (
+    INIT_PROMPT,
+    INPUT_IDLE_TIMEOUT,
+    SESSION_PATH,
+    SYSTEM_PROMPT,
+)
 
 console = Console()
 
@@ -27,6 +32,7 @@ _leftover = b""
 
 HELP = (
     "commands:\n"
+    "  /init      prompt the agent with INIT_PROMPT (create/update AGENTS.md)\n"
     "  /compact   summarise the oldest turns now (keep recent history verbatim)\n"
     "  /clear     wipe history and delete the session file (next run starts fresh)\n"
     "  /quit      save and exit  (also: /exit, /q)\n"
@@ -128,6 +134,9 @@ class _Driver:
         if name == "compact":
             self._do_compact()
             return True
+        if name == "init":
+            self._do_init()
+            return True
         console.print(f"[dim]unknown command '/{name}' — type /help[/]", markup=False)
         return True
 
@@ -146,6 +155,11 @@ class _Driver:
         else:
             before, after = result
             console.print(f"[yellow]compacted: {before:,} → {after:,} tokens[/]")
+
+    def _do_init(self) -> None:
+        """Run the agent with ``INIT_PROMPT`` as the task prompt."""
+        console.print("[dim]running INIT_PROMPT — this can run a while.[/]", markup=False)
+        self._run_task(INIT_PROMPT)
 
     def _do_clear(self) -> None:
         self.messages[:] = [{"role": "system", "content": SYSTEM_PROMPT}]

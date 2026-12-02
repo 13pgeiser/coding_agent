@@ -35,7 +35,8 @@ make mrproper     # delete the venv and caches
   left behind). Set `SESSION_PATH = None` to disable persistence.
 - On resume a `<resume-session>` directive names the original task, so a bare
   `continue` doesn't make the model re-read the repo.
-- REPL commands (`interactive.py`): `/compact` (force compaction now),
+- REPL commands (`interactive.py`): `/init` (prompt the agent with `INIT_PROMPT`
+  from `config.py` — create/update AGENTS.md), `/compact` (force compaction now),
   `/clear` (wipe history + delete session), `/quit` (save & exit). Ctrl-c
   mid-run saves state and returns to the prompt.
 

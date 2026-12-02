@@ -78,6 +78,25 @@ def test_driver_runs_tasks_and_handles_commands(tmp_path, monkeypatch):
     assert messages == [{"role": "system", "content": it_mod.SYSTEM_PROMPT}]
 
 
+def test_driver_runs_init_prompt(tmp_path, monkeypatch):
+    path = str(tmp_path / "session.json")
+    messages = [{"role": "system", "content": it_mod.SYSTEM_PROMPT}]
+    seen_tasks = []
+
+    def fake_run_agent(*args, **kwargs):
+        seen_tasks.append(kwargs["initial_messages"][-1]["content"])
+
+    monkeypatch.setattr(it_mod, "run_agent", fake_run_agent)
+    _feed_input(monkeypatch, ["/init", "/quit"])
+
+    it_mod._loop(it_mod._Driver(path, messages))
+
+    # /init ran INIT_PROMPT as a task and exited cleanly.
+    assert seen_tasks == [it_mod.INIT_PROMPT]
+    # The init turn is now the last user message in history.
+    assert messages[-1] == {"role": "user", "content": it_mod.INIT_PROMPT}
+
+
 def test_driver_quits_on_prompt_eof(tmp_path, monkeypatch):
     path = str(tmp_path / "session.json")
     messages = [{"role": "system", "content": it_mod.SYSTEM_PROMPT}]
