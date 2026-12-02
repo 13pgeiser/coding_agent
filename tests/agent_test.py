@@ -275,3 +275,56 @@ def test_run_agent_without_session_path_writes_nothing(tmp_path, no_stream, monk
     # No session_path: the (no-op) checkpoint must not touch the filesystem.
     agent_mod.run_agent("do it", session_path=None)
     assert list(tmp_path.iterdir()) == []
+
+
+# --------------------------------------------------------------------------- #
+# force_compaction + resume-label (most recent user turn)                      #
+# --------------------------------------------------------------------------- #
+def test_force_compaction_mutates_in_place_and_returns_counts():
+    from coding_agent.agent import force_compaction
+
+    # More than KEEP_RECENT messages so there is a real slice to summarise.
+    history = [{"role": "user", "content": f"turn {i} " * 20} for i in range(8)]
+    seen = []
+
+    def summarise(_history):
+        seen.append(_history)
+        return "a concise summary"
+
+    before, after = force_compaction(history, summarise=summarise)
+
+    assert before is not None and after is not None
+    assert before > after  # summarising shrank the conversation
+    assert seen  # the summariser was invoked
+    # Mutated in place: the oldest slice is now a single system summary.
+    assert history[0]["role"] == "system"
+    assert "a concise summary" in history[0]["content"]
+
+
+def test_force_compaction_returns_none_when_nothing_to_summarise():
+    from coding_agent.agent import force_compaction
+
+    messages = [{"role": "system", "content": "sys"}]
+    assert force_compaction(messages) is None
+    assert messages == [{"role": "system", "content": "sys"}]  # untouched
+
+
+def test_resume_label_uses_last_user_turn(tmp_path, no_stream, monkeypatch, capsys):
+    from coding_agent import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "execute_tool", lambda name, args: "canned result")
+    client = _RecordingClient([_Msg(content="all done")])
+    monkeypatch.setattr(agent_mod, "client", client)
+
+    history = [
+        {"role": "system", "content": agent_mod.SYSTEM_PROMPT},
+        {"role": "user", "content": "first task"},
+        {"role": "assistant", "content": "done1"},
+        {"role": "user", "content": "second task"},
+    ]
+    agent_mod.run_agent("ignored", initial_messages=history)
+
+    out = capsys.readouterr().out
+    assert "second task" in out  # the most recent turn is the resume label
+    assert "first task" not in out  # never the older turn
+

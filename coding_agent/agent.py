@@ -199,6 +199,25 @@ def _compact_messages(messages: list[Any], summarise) -> list[Any]:
     return [{"role": "system", "content": summary}, *keep]
 
 
+def force_compaction(messages: list[Any], summarise=None, encoding=None) -> tuple[int, int] | None:
+    """Run compaction now, on demand (e.g. a `/compact` command).
+
+    Returns ``(before, after)`` token counts for the conversation, or ``None``
+    when there was nothing to summarise. Mutates ``messages`` in place via
+    :func:`_compact_messages`; ``summarise`` and ``encoding`` are injected so
+    tests can drive it without an LLM / tokenizer.
+    """
+    summarise = summarise or _summarise
+    enc = encoding or context.get_encoding()
+    before = context.count_context_tokens(messages, enc)
+    compacted = _compact_messages(messages, summarise)
+    if compacted is messages:
+        return None
+    messages[:] = compacted  # apply in place (mirrors the loop's compaction)
+    after = context.count_context_tokens(messages, enc)
+    return before, after
+
+
 # --------------------------------------------------------------------------- #
 # Session save / restore                                                       #
 # --------------------------------------------------------------------------- #
