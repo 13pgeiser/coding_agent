@@ -52,7 +52,8 @@ make mrproper     # delete the venv and caches
 - `coding_agent/` — the package.
   - `config.py` — OpenAI client, `BASE_URL`, `MODEL`, and tunables
     (`MAX_STEPS`, `SHELL_TIMEOUT`, `INPUT_IDLE_TIMEOUT`, `STREAM`, `REASONING_EFFORT`, `SESSION_PATH`,
-    compaction / context-window knobs).
+    compaction / context-window knobs, and `TOOL_OUTPUT_MAX_LINES` — the line cap
+    for a tool's rendered console output, where `0` disables printing it).
   - `tools.py` — the 11 tool definitions (`TOOLS`) and their local implementations.
   - `agent.py` — the loop (`run_agent`), compaction (`force_compaction`), and
     session save/restore (`resume_session`, `resume_directive`).

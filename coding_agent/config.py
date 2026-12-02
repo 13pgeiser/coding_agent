@@ -9,13 +9,22 @@ BASE_URL = "http://localhost:9931/v1"
 MODEL = "local"
 
 # System prompt prepended to every conversation.
-SYSTEM_PROMPT = (
-    "You are an autonomous coding agent. Use the provided tools to write, "
-    "test, and debug code until the user's task is fully verified."
-)
+SYSTEM_PROMPT = """
+You are an autonomous coding agent. Use the provided tools to write,
+test, and debug code until the user's task is fully verified.
+
+# Communication
+- Use clear file paths when referring to files.
+- Keep responses clear and concise, and avoid unnecessary technical jargon.
+
+# Working in codebases
+- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.
+- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.
+- When it exists, read AGENTS.md
+"""
 
 # Max number of tool-calling steps before the agent stops.
-MAX_STEPS = 100
+MAX_STEPS = 200
 
 # Reasoning effort passed to the model for every request. Omit `extra_body` to
 # disable; this model streams its reasoning into `reasoning_content`.
@@ -35,7 +44,7 @@ SHELL_TIMEOUT = 240
 # a Unix `select()` (see coding_agent.interactive), so a session that goes idle
 # — you step away, or stdin is an open-but-idle pipe — exits instead of waiting
 # forever. No-op when 0.
-INPUT_IDLE_TIMEOUT = 600
+INPUT_IDLE_TIMEOUT = 240
 
 # --- Tool tunables -----------------------------------------------------------
 
@@ -45,6 +54,11 @@ INPUT_IDLE_TIMEOUT = 600
 # directory (gitignored) and is skipped by `search`/`ls` (dotfiles).
 SCRATCHPAD_PATH = ".agent_scratchpad.md"
 SCRATCHPAD_MAX_CHARS = 6000
+
+# Line cap for a tool's rendered output in the console (`_render_tool_result`).
+# A single command's stdout is capped so a huge result can't flood the terminal.
+# Set to 0 to disable rendering the tool output entirely.
+TOOL_OUTPUT_MAX_LINES = 50
 
 # Web / HTTP fetch (`fetch`, `web_search`). stdlib-only (urllib), so no extra
 # dependency. Bounded by a timeout and a hard byte cap; results are sliced to

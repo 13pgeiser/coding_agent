@@ -17,6 +17,7 @@ from coding_agent.config import (
     REASONING_EFFORT,
     STREAM,
     SYSTEM_PROMPT,
+    TOOL_OUTPUT_MAX_LINES,
     client,
 )
 from coding_agent.tools import TOOLS, execute_tool
@@ -61,7 +62,12 @@ def _render_tool_result(step: int, func_name: str, result: str) -> None:
     printing it here is what lets a human (or a saved replay) see command output
     in the console. Errors are rendered like a short inline block; anything else
     is shown verbatim, capped so a huge result can't flood the terminal.
+
+    A configured cap of ``0`` disables printing the result entirely (see
+    ``TOOL_OUTPUT_MAX_LINES``).
     """
+    if TOOL_OUTPUT_MAX_LINES <= 0:
+        return
     console.rule(f"[bold green]{func_name}[/]  \u2022  Result")
     body = result.strip()
     if body.startswith("Error"):
@@ -72,13 +78,12 @@ def _render_tool_result(step: int, func_name: str, result: str) -> None:
 
 def _render_tool_result_block(body: str) -> None:
     """Print a tool-result body with a max-lines cap so it can't flood output."""
-    max_lines = 200
     lines = body.splitlines()
-    shown = lines[:max_lines]
+    shown = lines[:TOOL_OUTPUT_MAX_LINES]
     extra = len(lines) - len(shown)
     console.print("\n".join(shown), soft_wrap=True)
     if extra > 0:
-        console.print(f"[dim]... (capped at {max_lines} lines; {extra} more)[/]")
+        console.print(f"[dim]... (capped at {TOOL_OUTPUT_MAX_LINES} lines; {extra} more)[/]")
 
 
 def _render_done(content: str) -> None:

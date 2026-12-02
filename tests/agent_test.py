@@ -311,6 +311,36 @@ def test_run_agent_renders_multiple_tool_results(tmp_path, no_stream, monkeypatc
     assert "result of read_file" in out
 
 
+def test_render_tool_result_capped_by_config(tmp_path, no_stream, monkeypatch, capsys):
+    """A tool result longer than the cap is truncated with a '... capped' note."""
+    from coding_agent import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "TOOL_OUTPUT_MAX_LINES", 3)
+    body = "\n".join(f"line {i}" for i in range(10))
+    agent_mod._render_tool_result(1, "run_shell", body)
+
+    out = capsys.readouterr().out
+    # The visible lines are shown...
+    assert "line 0" in out
+    assert "line 2" in out
+    # ...and the overflow is summarised, not dumped in full.
+    assert "capped at 3 lines; 7 more" in out
+    assert "line 3" not in out
+
+
+def test_render_tool_result_zero_disables_printing(tmp_path, no_stream, monkeypatch, capsys):
+    """A cap of 0 suppresses the tool output entirely (see TOOL_OUTPUT_MAX_LINES)."""
+    from coding_agent import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "TOOL_OUTPUT_MAX_LINES", 0)
+    agent_mod._render_tool_result(1, "run_shell", "hello from the command\nline two")
+
+    out = capsys.readouterr().out
+    assert "Result" not in out
+    assert "hello from the command" not in out
+    assert out == ""
+
+
 def test_resume_session_feeds_saved_history(tmp_path, no_stream, monkeypatch):
     from coding_agent import agent as agent_mod
     from coding_agent.agent import resume_session, save_session
