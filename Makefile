@@ -15,12 +15,14 @@ help:
 	@echo "make mrproper    delete the venv and other temporary files"
 
 # Create the venv and install dependencies on first run.
-# No-op once the venv interpreter exists.
+# No-op once the venv interpreter exists. Splits the runtime deps
+# (requirements.txt) from the test/check dev tools (requirements-dev.txt).
 bootstrap:
 	@if [ ! -x "$(PYTHON)" ]; then \
 		rm -rf $(VENV); \
 		python3 -m venv $(VENV); \
 		$(PYTHON) -m pip install -r requirements.txt; \
+		$(PYTHON) -m pip install -r requirements-dev.txt; \
 	fi
 
 # Format + lint + type-check. shfmt/shellcheck are gone: there are no shell

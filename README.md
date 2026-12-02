@@ -135,5 +135,6 @@ make mrproper
 - `Makefile` — `make run` (bootstrap venv + run), `make check` (format + lint +
   type-check), and `make mrproper` (delete venv and temp files).
 - `ruff.toml` — ruff config (line length 120, rules E/F/I).
-- `requirements.txt` — dependencies (`openai`, `rich` for output, plus the `ruff`, `ty`, `mdformat`, and `pytest` dev/test tools).
+- `requirements.txt` — runtime dependencies (`openai` for the client, `rich` for output, `tiktoken` for token counting).
+- `requirements-dev.txt` — test + static-analysis tools (`pytest`, `ruff`, `ty`, `mdformat`).
 - `AGENTS.md` — notes for future agents working in this repo.

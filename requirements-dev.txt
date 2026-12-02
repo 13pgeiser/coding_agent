@@ -1,0 +1,11 @@
+# Test / static-analysis tooling.
+#
+# The running agent needs none of these at import time. ruff and ty are also
+# available to the live agent via the `diagnostics` tool (it shells out to them
+# on PATH), so they're listed here for checks and for that tool -- but the agent
+# itself imports no ruff/ty/mdformat/pytest symbols. Install alongside the
+# runtime deps (see the `bootstrap` target in the Makefile).
+pytest
+ruff
+ty
+mdformat
