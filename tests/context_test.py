@@ -8,7 +8,7 @@ None of these need the LLM proxy that ``main.py`` requires.
 
 import pytest
 
-from coding_agent import context
+from coding_agent import config, context
 
 # --------------------------------------------------------------------------- #
 # Fake encodings / clients                                                     #
@@ -41,8 +41,14 @@ class _Resp:
 
 
 class _FakeModel:
-    def __init__(self, model_id, context_length=None):
+    """A model entry whose ``context_window`` (OpenAI standard) and ``meta``
+    (llama.cpp's ``n_ctx`` / ``context_length``) can be set independently.
+    """
+
+    def __init__(self, model_id, context_window=None, meta=None, context_length=None):
         self.id = model_id
+        self.context_window = context_window
+        self.meta = meta
         self.context_length = context_length
 
 
@@ -124,31 +130,42 @@ def test_resolve_max_context_returns_concrete_value_without_fetching():
     assert client.called is False  # a concrete cap needs no registry call
 
 
-def test_resolve_max_context_fetches_from_model():
-    client = _FakeClient(models=[_FakeModel("local", context_length=1_048_576)])
+def test_resolve_max_context_prefers_standard_context_window():
+    client = _FakeClient(models=[_FakeModel("local", context_window=1_048_576)])
     resolved, fetched = context.resolve_max_context(None, client)
     assert resolved == 1_048_576
     assert fetched is True
 
 
-def test_resolve_max_context_no_match_falls_back():
-    client = _FakeClient(models=[_FakeModel("something-else")])
+def test_resolve_max_context_falls_back_to_meta_n_ctx():
+    # llama.cpp reports meta.n_ctx, not context_window. The configured name
+    # ("local") doesn't match the proxy's real id, so the first exposed model
+    # is used and its n_ctx is read.
+    client = _FakeClient(models=[_FakeModel("/models/x.gguf", meta={"n_ctx": 262_144})])
     resolved, fetched = context.resolve_max_context(None, client)
-    assert resolved is None
-    assert fetched is False
+    assert resolved == 262_144
+    assert fetched is True
 
 
-def test_resolve_max_context_missing_context_length_falls_back():
-    client = _FakeClient(models=[_FakeModel("local")])  # no context_length
+def test_resolve_max_context_no_match_uses_first_model():
+    # No field matches; the first exposed model is used instead of giving up.
+    client = _FakeClient(models=[_FakeModel("/models/x.gguf", context_window=524_288)])
     resolved, fetched = context.resolve_max_context(None, client)
-    assert resolved is None
+    assert resolved == 524_288
+    assert fetched is True
+
+
+def test_resolve_max_context_no_window_uses_default():
+    client = _FakeClient(models=[_FakeModel("local")])  # no context_window, no meta
+    resolved, fetched = context.resolve_max_context(None, client)
+    assert resolved == config.DEFAULT_MAX_TOKENS
     assert fetched is False
 
 
 def test_resolve_max_context_raises_falls_back():
     client = _FakeClient(raises=True)
     resolved, fetched = context.resolve_max_context(None, client)
-    assert resolved is None
+    assert resolved == config.DEFAULT_MAX_TOKENS
     assert fetched is False
     assert client.called is True
 
@@ -157,22 +174,19 @@ def test_resolve_max_context_raises_falls_back():
 # format_context_line / compaction_note                                        #
 # --------------------------------------------------------------------------- #
 def test_format_context_line_with_cap_and_model():
-    line = context.format_context_line(41_904, 200_000, 32_000, "local")
-    assert line == "context: 41,904 / 200,000 tokens (margin 32,000)  [model: local]"
+    line = context.format_context_line(41_904, 262_144, 32_000, "local")
+    assert line == "context: 41,904 / 262,144 tokens (margin 32,000)  [model: local]"
 
 
-def test_format_context_line_without_cap():
-    line = context.format_context_line(41_904, None, 32_000, None)
-    assert line == "context: 41,904 / ∞ (margin 32,000)"
+def test_format_context_line_without_model():
+    line = context.format_context_line(41_904, 65_536, 32_000)
+    assert line == "context: 41,904 / 65,536 tokens (margin 32,000)"
 
 
-def test_compaction_note_returns_none_when_uncapped():
-    assert context.compaction_note(None, 100, 32_000) is None
-
-
-def test_compaction_note_returns_line_when_capped():
-    note = context.compaction_note(200_000, 168_000, 32_000, "local")
-    assert note == "context: 168,000 / 200,000 tokens (margin 32,000)  [model: local]"
+def test_compaction_note_returns_line():
+    note = context.compaction_note(65_536, 168_000, 32_000, "local")
+    assert note == "context: 168,000 / 65,536 tokens (margin 32,000)  [model: local]"
+    assert note == context.format_context_line(168_000, 65_536, 32_000, "local")
 
 
 # --------------------------------------------------------------------------- #
@@ -245,9 +259,11 @@ def test_config_compaction_defaults():
 
     assert config.COMPACTION_MARGIN == 32_000
     assert config.COMPACTION_KEEP_RECENT == 6
-    assert config.MAX_CONTEXT == 200_000
+    # Discovery by default; a concrete fallback cap if the proxy can't report.
+    assert config.MAX_CONTEXT is None
+    assert config.DEFAULT_MAX_TOKENS == 65_536
     # The single margin trigger: compaction fires below the ceiling by the margin.
-    assert config.MAX_CONTEXT - config.COMPACTION_MARGIN == 168_000
+    assert config.DEFAULT_MAX_TOKENS - config.COMPACTION_MARGIN == 33_536
 
 
 # --------------------------------------------------------------------------- #

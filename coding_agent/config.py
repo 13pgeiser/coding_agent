@@ -65,16 +65,22 @@ SESSION_PATH: str | None = None
 # part of the conversation is summarised and replaced so the agent can keep
 # working past the cap.
 #
-# MAX_CONTEXT (int | None): the model's context window in tokens. A concrete
-# value (the default 200_000) is the authoritative cap; set None to fetch the
-# window from the model registry via `client.models.list()` at start, falling
-# back to no cap if the proxy can't report it. 0 disables compaction (pure token
-# counting).
-MAX_CONTEXT = 200_000
+# MAX_CONTEXT (int | None): the model's context window in tokens. None (the
+# default) opts into discovering the window from the model registry via
+# `client.models.list()` at start (this repo's llama.cpp proxy reports it via
+# `meta.n_ctx`); a concrete value is the authoritative cap instead. When
+# discovery fails, the window falls back to DEFAULT_MAX_TOKENS, so the agent
+# always has a ceiling -- it never runs uncapped. 0 disables compaction (pure
+# token counting).
+MAX_CONTEXT = None
+# Concrete fallback context window (tokens) when the proxy can't report one.
+# 64k fits most local models; discovery (see context.resolve_max_context) takes
+# precedence over this.
+DEFAULT_MAX_TOKENS = 65_536
 # Tokens of head-room kept below the ceiling before compaction fires. This is
 # the single trigger: compaction fires once the running count reaches
-# MAX_CONTEXT - COMPACTION_MARGIN (e.g. 200_000 - 32_000 = 168_000). It is the
-# value the task explicitly asks to be configurable.
+# MAX_CONTEXT - COMPACTION_MARGIN. It is the value the task explicitly asks to
+# be configurable.
 COMPACTION_MARGIN = 32_000
 # One-line prompt used to ask the model to summarise the old context.
 COMPACTION_SUMMARY_HINT = (

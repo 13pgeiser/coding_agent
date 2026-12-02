@@ -69,50 +69,59 @@ def count_context_tokens(messages: Iterable[dict], encoding) -> int:
     return sum(count_message_tokens(message, encoding) for message in messages)
 
 
-def resolve_max_context(requested: int | None, client) -> tuple[int | None, bool]:
+def resolve_max_context(requested: int | None, client) -> tuple[int, bool]:
     """Return ``(max_context, fetched_from_model)``.
 
-    A concrete ``requested`` value (the configured ``MAX_CONTEXT``) is the
-    authoritative cap and is returned as-is with ``fetched_from_model`` False.
-    When ``requested`` is ``None``, the agent best-effort asks the model
-    registry via ``client.models.list()`` for the window (first model matching
-    ``config.MODEL`` by ``id``, read off its ``context_length``), returning
-    ``(ctx, True)`` when it reports one and ``(None, False)`` on any failure or
-    absence -- the fetch never being fatal.
+    A concrete ``requested`` value (an explicit cap, or a configured
+    ``MAX_CONTEXT`` that is concrete) is authoritative and returned as-is with
+    ``fetched_from_model`` False. When ``requested`` is ``None``, the agent
+    best-effort asks the model registry via ``client.models.list()`` for the
+    window:
+
+    1. the OpenAI-standard ``context_window`` field, then
+    2. llama.cpp's ``meta.n_ctx`` (this repo's proxy reports that, but standard
+       providers may not),
+
+    read off the first model matching ``config.MODEL`` by ``id`` -- or the first
+    exposed model, since a proxy often aliases the configured name to a concrete
+    model id (e.g. "local" -> "/models/x.gguf"). Returns ``(ctx, True)`` when a
+    window is reported, otherwise ``(DEFAULT_MAX_TOKENS, False)`` -- a concrete
+    fallback so the agent always has a ceiling. The fetch is never fatal.
     """
-    from coding_agent.config import MODEL
+    from coding_agent.config import DEFAULT_MAX_TOKENS, MODEL
 
     if requested is not None:
         return requested, False
     try:
-        for model in client.models.list():
-            if getattr(model, "id", None) == MODEL:
-                ctx = getattr(model, "context_length", None)
-                if ctx:
-                    return ctx, True
+        models = list(client.models.list())
     except Exception:
-        pass
-    return None, False
+        return DEFAULT_MAX_TOKENS, False
+    candidate = next((m for m in models if getattr(m, "id", None) == MODEL), models[0]) if models else None
+    if candidate is None:
+        return DEFAULT_MAX_TOKENS, False
+    window = getattr(candidate, "context_window", None)
+    if not window:
+        meta = getattr(candidate, "meta", None)
+        if isinstance(meta, dict):
+            window = meta.get("n_ctx") or meta.get("context_length")
+    if window:
+        return int(window), True
+    return DEFAULT_MAX_TOKENS, False
 
 
-def format_context_line(used: int, max_ctx: int | None, margin: int, model: str | None = None) -> str:
+def format_context_line(used: int, max_ctx: int, margin: int, model: str | None = None) -> str:
     """Render the per-step context line, e.g.
 
-    ``context: 41,904 / 200,000 tokens (margin 32,000)  [model: local]``.
+    ``context: 41,904 / 262,144 tokens (margin 32,000)  [model: local]``.
     """
-    cap = f" / {max_ctx:,} tokens" if max_ctx else " / ∞"
     model_tag = f"  [model: {model}]" if model else ""
-    return f"context: {used:,}{cap} (margin {margin:,}){model_tag}"
+    return f"context: {used:,} / {max_ctx:,} tokens (margin {margin:,}){model_tag}"
 
 
-def compaction_note(max_ctx: int | None, used: int, margin: int, model: str | None = None) -> str | None:
-    """One-line status block for ``compaction.md``, or ``None`` when uncapped.
-
-    Mirrors the per-step context line (see :func:`format_context_line`); returns
-    ``None`` when there is no cap so the agent can say so.
+def compaction_note(max_ctx: int, used: int, margin: int, model: str | None = None) -> str:
+    """One-line status block for ``compaction.md`` (mirrors
+    :func:`format_context_line`).
     """
-    if not max_ctx:
-        return None
     return format_context_line(used, max_ctx, margin, model)
 
 

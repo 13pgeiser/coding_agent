@@ -288,17 +288,19 @@ def run_agent(
     active_task: str = task or ""
 
     # Resolve the context window and tokenizer once. A concrete configured cap
-    # is authoritative; None opts into fetching the window from the model
-    # registry. `resolve_max_context` never raises.
+    # is authoritative; the default None opts into discovering the window from
+    # the model registry (falling back to DEFAULT_MAX_TOKENS). `resolve_max_context`
+    # never raises.
     enc = context.get_encoding() if encoding is None else encoding
-    # A None `max_context` means "use the configured cap"; only a concrete value
-    # passed by a caller overrides it. (Passing None straight to `resolve_max_context`
-    # would opt into a model fetch, which is not the default behaviour.)
-    resolved_max, fetched = context.resolve_max_context(max_context if max_context is not None else MAX_CONTEXT, client)
-    if resolved_max is None:
-        console.print("[dim]context window: uncapped — showing token counts only[/]")
-    elif not fetched:
-        console.print(f"[dim]context window: {resolved_max:,} tokens (fallback; model didn't report one)[/]")
+    # A None `max_context` means "use the configured cap (None = discover from
+    # the proxy)"; only a concrete value passed by a caller overrides it.
+    requested_for_resolve = max_context if max_context is not None else MAX_CONTEXT
+    resolved_max, fetched = context.resolve_max_context(requested_for_resolve, client)
+    # A concrete requested cap is authoritative (nothing to say). When the
+    # configured cap is None and discovery couldn't read a window, the proxy
+    # fell back to DEFAULT_MAX_TOKENS, so flag it.
+    if requested_for_resolve is None and not fetched:
+        console.print(f"[dim]context window: {resolved_max:,} tokens (fallback; proxy didn't report one)[/]")
 
     # Per-step context display + compaction, living inside the loop so they see
     # the full history that will be sent on the next call. `last_used` /

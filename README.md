@@ -73,7 +73,10 @@ make mrproper
 - **Context window** — the agent prints its running token count after every step
   and auto-compacts (summarises the oldest turns) before it runs out of context.
   The cap (`MAX_CONTEXT`) and the trigger margin (`COMPACTION_MARGIN`, 32k) are
-  tuned in `coding_agent/config.py`.
+  tuned in `coding_agent/config.py`. `MAX_CONTEXT` defaults to `None`, so the
+  window is discovered from the proxy at start (it reads the standard
+  `context_window` field, then llama.cpp's `meta.n_ctx`), falling back to
+  `DEFAULT_MAX_TOKENS` (64k) when the proxy reports nothing.
 
 ## Tools available to the agent
 
