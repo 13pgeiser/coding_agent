@@ -43,3 +43,5 @@ run: bootstrap
 mrproper:
 	rm -rf $(VENV) .ruff_cache .pytest_cache
 	find . -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+	find . -name '*.bak' -type f -exec rm -f {} + 2>/dev/null || true
+	rm -rf ./.venv
