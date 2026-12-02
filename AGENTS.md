@@ -51,7 +51,7 @@ make mrproper     # delete the venv and caches
 
 - `coding_agent/` — the package.
   - `config.py` — OpenAI client, `BASE_URL`, `MODEL`, and tunables
-    (`MAX_STEPS`, `SHELL_TIMEOUT`, `STREAM`, `REASONING_EFFORT`, `SESSION_PATH`,
+    (`MAX_STEPS`, `SHELL_TIMEOUT`, `INPUT_IDLE_TIMEOUT`, `STREAM`, `REASONING_EFFORT`, `SESSION_PATH`,
     compaction / context-window knobs).
   - `tools.py` — the 11 tool definitions (`TOOLS`) and their local implementations.
   - `agent.py` — the loop (`run_agent`), compaction (`force_compaction`), and
@@ -72,5 +72,11 @@ make mrproper     # delete the venv and caches
   window is discovered from the proxy, falling back to 64k).
 - Token counting is best-effort: it falls back to a byte estimate when
   `tiktoken` is missing, so the agent still runs without it.
+- The interactive REPL won't hang: the prompt read has a Unix `select()`
+  idle-timeout (`INPUT_IDLE_TIMEOUT` in `config.py`) — an idle session exits
+  instead of blocking forever, and a non-terminal stdin (a piped or captured
+  child, e.g. the built binary) warns and exits rather than wedging on a prompt.
+- Tool subprocesses (`run_shell`, `git`, diagnostics) run with `stdin=DEVNULL`
+  so a child can never grab the interactive TTY and block the loop.
 
 See `README.md` for the full tool table.

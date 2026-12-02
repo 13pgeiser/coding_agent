@@ -28,8 +28,14 @@ REASONING_EFFORT = "medium"
 # `stream=True` path is what enables live reasoning.
 STREAM = True
 
-# Timeout (seconds) for run_shell.
+# Timeout (seconds) for run_shell. A child that outlives this is terminated.
 SHELL_TIMEOUT = 240
+
+# Idle timeout (seconds) for the interactive prompt. The REPL read is guarded by
+# a Unix `select()` (see coding_agent.interactive), so a session that goes idle
+# — you step away, or stdin is an open-but-idle pipe — exits instead of waiting
+# forever. No-op when 0.
+INPUT_IDLE_TIMEOUT = 600
 
 # --- Tool tunables -----------------------------------------------------------
 

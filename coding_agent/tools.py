@@ -413,6 +413,7 @@ def _git(args: dict) -> str:
         capture_output=True,
         text=True,
         timeout=SHELL_TIMEOUT,
+        stdin=subprocess.DEVNULL,
     )
     if root.returncode != 0:
         raise RuntimeError("not inside a git repository")
@@ -424,6 +425,7 @@ def _git(args: dict) -> str:
             capture_output=True,
             text=True,
             timeout=SHELL_TIMEOUT,
+            stdin=subprocess.DEVNULL,
         )
         body = (result.stdout or "").strip()
         if result.stderr.strip():
@@ -444,6 +446,7 @@ def _git(args: dict) -> str:
             capture_output=True,
             text=True,
             timeout=SHELL_TIMEOUT,
+            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             raise RuntimeError((result.stderr or "git stash failed").strip())
@@ -452,6 +455,7 @@ def _git(args: dict) -> str:
             capture_output=True,
             text=True,
             timeout=SHELL_TIMEOUT,
+            stdin=subprocess.DEVNULL,
         )
         stash_ref = next(
             (line.split(":")[0] for line in listing.stdout.splitlines() if line.startswith("stash@")),
@@ -464,6 +468,7 @@ def _git(args: dict) -> str:
         capture_output=True,
         text=True,
         timeout=SHELL_TIMEOUT,
+        stdin=subprocess.DEVNULL,
     )
     if result.returncode != 0:
         raise RuntimeError((result.stderr or "git stash pop failed").strip())
@@ -684,7 +689,9 @@ def _diag_ruff(scope: str | None, max_results: int) -> str:
     cmd = ["ruff", "check", "--output-format", "json"]
     if scope:
         cmd.append(scope)
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT, env=_diag_env())
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT, env=_diag_env(), stdin=subprocess.DEVNULL
+    )
     stdout = (result.stdout or "").strip()
     if stdout in ("", "[]"):
         return "ruff: clean (0 issues)"
@@ -714,7 +721,9 @@ def _diag_ty(scope: str | None, max_results: int) -> str:
     cmd = ["ty", "check", "--output-format", "gitlab"]
     if scope:
         cmd.append(scope)
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT, env=_diag_env())
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT, env=_diag_env(), stdin=subprocess.DEVNULL
+    )
     stdout = (result.stdout or "").strip()
     if stdout in ("", "[]", "No diagnostics found."):
         return "ty: clean (0 issues)"
@@ -745,7 +754,7 @@ def _diag_pytest(scope: str | None, max_results: int) -> str:
     cmd = [sys.executable, "-m", "pytest", "-q"]
     if scope:
         cmd.append(scope)
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=SHELL_TIMEOUT, stdin=subprocess.DEVNULL)
     output = (result.stdout or "") + (result.stderr or "")
 
     summary = ""
@@ -785,7 +794,14 @@ def execute_tool(name: str, args: dict) -> str:
     """Run a tool locally and return its output as text."""
     try:
         if name == "run_shell":
-            res = subprocess.run(args["command"], shell=True, capture_output=True, text=True, timeout=SHELL_TIMEOUT)
+            res = subprocess.run(
+                args["command"],
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=SHELL_TIMEOUT,
+                stdin=subprocess.DEVNULL,
+            )
             return f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         elif name == "read_file":
             with open(args["path"], "r", encoding="utf-8") as f:

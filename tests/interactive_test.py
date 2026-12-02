@@ -10,24 +10,33 @@ from coding_agent import interactive as it_mod
 
 
 class _Queue:
-    """A one-shot queue of strings fed to a monkeypatched ``input``.
+    """A one-shot queue of strings fed to a monkeypatched ``_read_line``.
 
-    Returns each queued line in order, then raises ``EOFError`` (simulating
-    ctrl-d / prompt ctrl-c) so the loop can exit.
+    Returns each queued line in order, then ``""`` (simulating EOF / ctrl-d) so
+    the loop can exit.
     """
 
     def __init__(self, lines):
         self._lines = iter(lines)
 
-    def __call__(self, prompt=""):
+    def __call__(self, timeout):
         try:
             return next(self._lines)
         except StopIteration:
-            raise EOFError
+            return ""
 
 
 def _feed_input(monkeypatch, lines):
-    monkeypatch.setattr("builtins.input", _Queue(lines))
+    monkeypatch.setattr(it_mod, "_read_line", _Queue(lines))
+
+
+def _force_tty(monkeypatch):
+    """Pretend stdin is a terminal so the non-terminal guard doesn't fire."""
+    monkeypatch.setattr(it_mod, "_is_interactive", lambda: True)
+
+
+def _never(*args, **kwargs):  # a stub that fails loudly if actually invoked
+    raise AssertionError("should not be called")
 
 
 # --------------------------------------------------------------------------- #
@@ -126,6 +135,7 @@ def test_run_interactive_resumes_existing_session(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setattr(it_mod, "SESSION_PATH", path)
     monkeypatch.setattr(it_mod, "run_agent", lambda **kwargs: seen.append(list(kwargs["initial_messages"])))
+    _force_tty(monkeypatch)
     _feed_input(monkeypatch, ["continue work"])
 
     it_mod.run_interactive()
@@ -146,6 +156,7 @@ def test_run_interactive_starts_fresh_without_session(monkeypatch):
     monkeypatch.setattr(it_mod, "SESSION_PATH", None)
     seen = []
     monkeypatch.setattr(it_mod, "run_agent", lambda **kwargs: seen.append(list(kwargs["initial_messages"])))
+    _force_tty(monkeypatch)
     _feed_input(monkeypatch, ["new task"])
 
     it_mod.run_interactive()
@@ -154,6 +165,50 @@ def test_run_interactive_starts_fresh_without_session(monkeypatch):
     first = seen[0]
     assert first[0] == {"role": "system", "content": it_mod.SYSTEM_PROMPT}
     assert first[-1] == {"role": "user", "content": "new task"}
+
+
+# --------------------------------------------------------------------------- #
+# non-terminal guard + idle timeout (the hang fixes)                          #
+# --------------------------------------------------------------------------- #
+def test_run_interactive_exits_when_not_a_terminal(monkeypatch):
+    # A pipe / captured child can never answer a prompt, so the REPL must not
+    # block on it: warn and exit instead.
+    monkeypatch.setattr(it_mod, "_is_interactive", lambda: False)
+    monkeypatch.setattr(it_mod, "SESSION_PATH", None)
+    monkeypatch.setattr(it_mod, "run_agent", _never)
+
+    with it_mod.console.capture() as cap:
+        it_mod.run_interactive()
+
+    assert "not a terminal" in cap.get()
+
+
+def test_loop_exits_on_idle_timeout(tmp_path, monkeypatch):
+    path = str(tmp_path / "session.json")
+    messages = [{"role": "system", "content": it_mod.SYSTEM_PROMPT}]
+    monkeypatch.setattr(it_mod, "run_agent", lambda **kwargs: None)
+    monkeypatch.setattr(it_mod, "_read_line", lambda timeout: None)  # immediate idle
+    driver = it_mod._Driver(path, messages)
+
+    with it_mod.console.capture() as cap:
+        it_mod._loop(driver)
+
+    assert "idle" in cap.get()
+
+
+def test_read_line_reads_a_line_then_eof():
+    import os
+
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"hello\nworld\n")
+        assert it_mod._read_line(1, fd=read_fd) == "hello"
+        assert it_mod._read_line(1, fd=read_fd) == "world"
+        # A second EOF (pipe closed) is surfaced as "" so the loop exits.
+        os.close(write_fd)
+        assert it_mod._read_line(1, fd=read_fd) == ""
+    finally:
+        os.close(read_fd)
 
 
 # --------------------------------------------------------------------------- #
