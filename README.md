@@ -113,7 +113,7 @@ make mrproper
 | `write_file` | Writes/overwrites a file with the given content |
 | `edit_file` | Replaces an exact snippet (or line range) in a file, atomically |
 | `search` | Regex search across files → `path:line: match` (bounded) |
-| `git` | Structured git ops: status, diff, stash, restore_stash |
+| `git` | Structured git ops: status, diff, commit, push, stash, restore_stash |
 | `ls` | Bounded, indented directory listing (dotfiles hidden by default) |
 | `notes` | Persistent scratchpad — read/append/reset notes outside the context window (plan & findings) |
 | `diagnostics` | Bounded, structured ruff/ty/pytest summaries → `file:line: severity: rule: message` |

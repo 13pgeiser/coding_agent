@@ -7,6 +7,8 @@ These exercise the filesystem, shell, and git-backed tools directly through
 """
 
 import http.server
+import os
+import shutil
 import subprocess
 
 import pytest
@@ -307,12 +309,17 @@ def test_ls_depth_limit(tmp_path):
 def git_repo(tmp_path) -> str:
     repo = tmp_path / "repo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "agent@test"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "Agent"], cwd=repo, check=True)
+    # Use the `git -C <dir>` form for *every* invocation (init included) so the
+    # fixture never relies on the process cwd. Mixing cwd=repo with git -C is
+    # what trips git's "dubious ownership" protection below.
+    subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+    # Local identity so commits have something to attribute; without it commits
+    # fail with "Please tell me who you are" on a fresh clone.
+    subprocess.run(["git", "-C", repo, "config", "user.email", "agent@test"], check=True)
+    subprocess.run(["git", "-C", repo, "config", "user.name", "Agent"], check=True)
     (repo / "file.txt").write_text("hello\n")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    subprocess.run(["git", "-C", repo, "add", "."], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "init"], check=True)
     return str(repo)
 
 
@@ -354,6 +361,100 @@ def test_git_unknown_action_returns_error(git_repo, monkeypatch):
     monkeypatch.chdir(git_repo)
     result = execute_tool("git", {"action": "explode"})
     assert "unknown git action" in result
+
+
+def test_git_commit(git_repo, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    with open(git_repo + "/file.txt", "a") as handle:
+        handle.write("committed change\n")
+    result = execute_tool("git", {"action": "commit", "message": "add the change"})
+    assert "Committed on" in result
+    # The commit actually landed in the repo.
+    log = subprocess.run(
+        ["git", "-C", git_repo, "log", "-1", "--format=%s"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert log.stdout.strip() == "add the change"
+
+
+def test_git_commit_default_message(git_repo, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    with open(git_repo + "/file.txt", "a") as handle:
+        handle.write("messageless change\n")
+    result = execute_tool("git", {"action": "commit"})
+    assert "Committed on" in result
+    log = subprocess.run(
+        ["git", "-C", git_repo, "log", "-1", "--format=%s"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert log.stdout.strip() == "agent commit"
+
+
+def test_git_commit_all_stages_untracked(git_repo, tmp_path, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    (tmp_path / "brand-new.txt").write_text("tracked on commit\n")
+    # Copy it into the repo so we have an untracked file to stage on commit.
+    shutil.copy2(str(tmp_path / "brand-new.txt"), os.path.join(git_repo, "brand-new.txt"))
+    result = execute_tool("git", {"action": "commit", "all": True, "message": "stage and commit new file"})
+    assert "Committed on" in result
+    status = subprocess.run(
+        ["git", "-C", git_repo, "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert status.stdout.strip() == ""  # the new file was staged by the commit
+
+
+def test_git_commit_when_nothing_to_commit(git_repo, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    result = execute_tool("git", {"action": "commit", "message": "nothing here"})
+    # git errors out with a non-zero exit; the failure is surfaced, not raised.
+    assert "git commit failed" in result
+
+
+def test_git_commit_no_repo(tmp_path, monkeypatch):
+    # Run in a plain directory (not a git repo) — the guard rejects it.
+    monkeypatch.chdir(tmp_path)
+    result = execute_tool("git", {"action": "commit", "message": "x"})
+    assert "not inside a git repository" in result
+
+
+def test_git_push(git_repo, tmp_path, monkeypatch):
+    # Set up a bare remote so `push` has somewhere to go.
+    bare = str(tmp_path / "remote.git")
+    subprocess.run(["git", "init", "--bare", "-q", bare], check=True)
+    subprocess.run(["git", "-C", git_repo, "remote", "add", "origin", bare], check=True)
+    # Discover the real default branch (git may call it main or master).
+    branch = subprocess.run(
+        ["git", "-C", git_repo, "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    monkeypatch.chdir(git_repo)
+    result = execute_tool("git", {"action": "push", "remote": "origin", "branch": branch, "set_upstream": True})
+    assert "Pushed." in result
+
+    # The bare remote now has the commit.
+    remote_head = subprocess.run(
+        ["git", "-C", bare, "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    local_head = subprocess.run(
+        ["git", "-C", git_repo, "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert remote_head.stdout.strip() == local_head.stdout.strip()
 
 
 # --------------------------------------------------------------------------- #

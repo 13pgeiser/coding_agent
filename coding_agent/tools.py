@@ -143,19 +143,41 @@ TOOLS: list[Any] = [
         "function": {
             "name": "git",
             "description": (
-                "Structured, safe git operations: status, diff, stash, restore_stash. Runs from the "
-                "repository root. Fails if not inside a git repository. Use stash before a risky "
-                "operation so changes are recoverable."
+                "Structured, safe git operations: status, diff, commit, push, stash, restore_stash. "
+                "Runs from the repository root. Fails if not inside a git repository. Use stash before "
+                "a risky operation so changes are recoverable."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "diff", "stash", "restore_stash"],
+                        "enum": ["status", "diff", "commit", "push", "stash", "restore_stash"],
                         "description": "Operation to run (default 'status')",
                     },
-                    "message": {"type": "string", "description": "Message for stash (auto-generated if omitted)"},
+                    "message": {
+                        "type": "string",
+                        "description": "Commit or stash message (auto-generated for stash if omitted)",
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": (
+                            "commit: stage all changes (including new files) before committing "
+                            "(git add -A); default true, set false to commit only what's already staged"
+                        ),
+                    },
+                    "remote": {
+                        "type": "string",
+                        "description": "push: remote name to push to (default 'origin')",
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "push: branch to push; defaults to the current branch",
+                    },
+                    "set_upstream": {
+                        "type": "boolean",
+                        "description": "push: pass -u to set the upstream; default false",
+                    },
                 },
                 "required": ["action"],
             },
@@ -402,9 +424,9 @@ def _search(args: dict) -> str:
 
 
 def _git(args: dict) -> str:
-    """Structured, safe git operations (status/diff/stash/restore_stash)."""
+    """Structured, safe git operations (status/diff/commit/push/stash/restore_stash)."""
     action = args.get("action", "status")
-    allowed = ("status", "diff", "stash", "restore_stash")
+    allowed = ("status", "diff", "commit", "push", "stash", "restore_stash")
     if action not in allowed:
         raise ValueError(f"unknown git action {action!r}; choose from {allowed}")
 
@@ -435,10 +457,69 @@ def _git(args: dict) -> str:
             body = "\n".join(lines[:cap]) + f"\n... (capped at {cap} lines)"
         return body
 
+    def _current_branch() -> str:
+        branch = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=SHELL_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        return branch.stdout.strip()
+
     if action == "status":
         return run("status", "-s") or "No changes."
     if action == "diff":
         return run("diff") or "No staged or unstaged changes."
+    if action == "commit":
+        message = args.get("message") or "agent commit"
+        # Stage everything by default (a bare "commit" should capture the change
+        # the user is looking at). Only skip staging when explicitly all=False,
+        # so `args.get("all")` being None/absent still stages.
+        if args.get("all") is not False:
+            add = subprocess.run(
+                ["git", "-C", repo_root, "add", "-A"],
+                capture_output=True,
+                text=True,
+                timeout=SHELL_TIMEOUT,
+                stdin=subprocess.DEVNULL,
+            )
+            if add.returncode != 0:
+                raise RuntimeError((add.stderr or "git add failed").strip())
+        result = subprocess.run(
+            ["git", "-C", repo_root, "commit", "-m", message],
+            capture_output=True,
+            text=True,
+            timeout=SHELL_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or "git commit failed").strip())
+        commit = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=SHELL_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        branch = _current_branch()
+        return f"Committed on {branch}: {commit.stdout.strip()}."
+    if action == "push":
+        remote = args.get("remote", "origin")
+        branch = args.get("branch") or _current_branch()
+        cmd = ["push", remote, branch]
+        if args.get("set_upstream"):
+            cmd.insert(1, "-u")  # git -u <remote> <branch>
+        result = subprocess.run(
+            ["git", "-C", repo_root, *cmd],
+            capture_output=True,
+            text=True,
+            timeout=SHELL_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or "git push failed").strip())
+        return "Pushed."
     if action == "stash":
         message = args.get("message") or f"agent snapshot {datetime.now():%Y-%m-%d %H:%M:%S}"
         result = subprocess.run(
