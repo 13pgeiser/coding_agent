@@ -6,6 +6,8 @@ and compaction fires when the running count breaches the margin.
 None of these need the LLM proxy that ``main.py`` requires.
 """
 
+import re
+
 import pytest
 
 from coding_agent import config, context
@@ -382,3 +384,52 @@ def test_run_agent_prints_context_line_even_without_usage(tmp_path, no_stream, m
 
     agent_mod.run_agent("do it")
     assert "context:" in capsys.readouterr().out
+
+
+def test_context_count_grows_without_usage(tmp_path, no_stream, monkeypatch, capsys):
+    # A proxy that never streams usage must still show a count that grows as
+    # history accumulates (regression: it previously froze at the first step
+    # because the first fallback value was carried forward forever).
+    from coding_agent import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "execute_tool", lambda name, args: "canned result")
+    monkeypatch.setattr(agent_mod, "_summarise", lambda history: "a concise summary")
+    monkeypatch.setattr(agent_mod, "COMPACTION_KEEP_RECENT", 0)
+
+    class _NoUsageResponse:
+        def __init__(self, message):
+            self.choices = [type("C", (), {"message": message})()]
+
+    class _NoUsageCreate:
+        def __init__(self, client):
+            self._client = client
+
+        def create(self, messages, **kwargs):
+            return _NoUsageResponse(self._client._queue.pop(0))
+
+    class _NoUsageClient:
+        def __init__(self, messages):
+            self._queue = list(messages)
+            self.chat = _NoUsageChat(self)
+
+    class _NoUsageChat:
+        def __init__(self, creator):
+            self.completions = _NoUsageCreate(creator)
+
+    client = _NoUsageClient(
+        [
+            _ChatMessage(tool_calls=[_ToolCall("c1", "read_file", '{"path": "a.py"}')]),
+            _ChatMessage(tool_calls=[_ToolCall("c2", "read_file", '{"path": "b.py"}')]),
+            _ChatMessage(content="all done"),
+        ]
+    )
+    monkeypatch.setattr(agent_mod, "client", client)
+
+    agent_mod.run_agent("do the thing")
+
+    counts = [
+        int(m.replace(",", ""))
+        for m in re.findall(r"context:\s*([\d,]+)", capsys.readouterr().out)
+    ]
+    assert len(counts) >= 3  # three steps printed a context line
+    assert counts[0] < counts[-1]  # the count rose as the conversation grew

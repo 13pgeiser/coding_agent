@@ -325,10 +325,11 @@ def run_agent(
         console.print(f"[dim]context window: {resolved_max:,} tokens (fallback; proxy didn't report one)[/]")
 
     # Per-step context display + compaction, living inside the loop so they see
-    # the full history that will be sent on the next call. `last_used` /
-    # `last_prompt_tokens` / `last_model_id` carry the most recent usage snapshot
-    # so later steps can show an exact prompt-token number even when the current
-    # step didn't stream usage.
+    # the full history that will be sent on the next call. Prefer a fresh usage
+    # snapshot when the proxy streams it; otherwise count the CURRENT
+    # conversation so the displayed count keeps growing as history accumulates
+    # (a proxy that never streams usage must still show a rising count, not one
+    # frozen at the first step).
     last_used: int | None = None
     last_prompt_tokens: int | None = None
     last_model_id: str | None = None
@@ -337,13 +338,19 @@ def run_agent(
         nonlocal last_used, last_prompt_tokens, last_model_id
         if usage is not None:
             used, prompt, model_id = usage
-            last_used = used
-            last_prompt_tokens = prompt
-            last_model_id = model_id
-        if last_used is not None:
-            return last_used
-        # No usage yet (first step, or a proxy that didn't stream it): count the
-        # whole conversation as a best-effort fallback.
+            # A real usage snapshot always carries prompt_tokens; the
+            # "no usage" sentinel is ``(0, None, None)`` (see
+            # ``context.estimate_usage_from_last``), so ``prompt is None`` is
+            # the signal that the proxy reported nothing.
+            if prompt is not None:
+                last_used = used
+                last_prompt_tokens = prompt
+                last_model_id = model_id
+                return used
+        # No usage streamed this step (or the proxy reported none): count the
+        # current conversation as an always-best-effort, always-current fallback
+        # so the displayed count grows as history accumulates instead of
+        # freezing at whatever the first step reported.
         last_used = context.count_context_tokens(messages, enc)
         return last_used
 

@@ -45,26 +45,57 @@ def token_count(text: str, encoding) -> int:
     return max(1, len(text) // 4)
 
 
-def count_message_tokens(message: dict, encoding) -> int:
+def _message_content(message: Any) -> str | None:
+    """A message's ``content`` as a history dict or SDK message object."""
+    if isinstance(message, dict):
+        return message.get("content")
+    return getattr(message, "content", None)
+
+
+def _message_tool_calls(message: Any) -> list[Any] | None:
+    """A message's ``tool_calls`` as a history dict or SDK message object."""
+    if isinstance(message, dict):
+        return message.get("tool_calls")
+    return getattr(message, "tool_calls", None)
+
+
+def _tool_call_function(tool_call: Any) -> Any:
+    """The ``function`` of a tool call (dict or SDK ``ToolCall`` object)."""
+    if isinstance(tool_call, dict):
+        return tool_call.get("function") or {}
+    return getattr(tool_call, "function", None) or {}
+
+
+def _field(function: Any, name: str, default: str) -> str:
+    """A ``name`` field of a function (dict keys or SDK attributes)."""
+    if isinstance(function, dict):
+        return function.get(name, default)
+    return getattr(function, name, None) or default
+
+
+def count_message_tokens(message: Any, encoding) -> int:
     """Approximate the token cost of one conversation entry.
 
     Mirrors OpenAI's ``_num_tokens_from_messages`` heuristic: the content's
     tokens plus a fixed per-field overhead, with a little extra for the name and
-    arguments of any tool calls the entry carries.
+    arguments of any tool calls the entry carries. Accepts either a history
+    dict or an SDK message object (the non-streaming path leaves
+    ``choices[0].message`` as an object rather than a dict), so the running
+    count works in both modes.
     """
     total = _TOKENS_PER_MESSAGE
-    content = message.get("content")
+    content = _message_content(message)
     if content:
         total += token_count(content, encoding)
-    for tool_call in message.get("tool_calls") or []:
+    for tool_call in _message_tool_calls(message) or []:
         total += _TOKENS_PER_MESSAGE
-        fn = tool_call.get("function") or {}
-        total += token_count(fn.get("name", ""), encoding)
-        total += token_count(fn.get("arguments", ""), encoding)
+        fn = _tool_call_function(tool_call)
+        total += token_count(_field(fn, "name", ""), encoding)
+        total += token_count(_field(fn, "arguments", ""), encoding)
     return total
 
 
-def count_context_tokens(messages: Iterable[dict], encoding) -> int:
+def count_context_tokens(messages: Iterable[Any], encoding) -> int:
     """Sum ``count_message_tokens`` over a whole conversation."""
     return sum(count_message_tokens(message, encoding) for message in messages)
 
