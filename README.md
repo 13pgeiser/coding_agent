@@ -26,8 +26,31 @@ The agent reads, writes, and runs shell commands to complete a task end-to-end
 ## Run
 
 ```bash
-make run          # creates the venv, installs deps, and runs main.py
+make run          # creates the venv, installs deps, then starts the interactive agent
+make demo         # same venv; runs the fibonacci task once and exits (quick smoke test)
 ```
+
+`make run` starts an interactive REPL (see [Interactive mode](#interactive-mode))
+that resumes any existing session. `make demo` bypasses the REPL and runs one
+fixed task fresh, so it's the fast way to sanity-check a proxy or a change.
+
+## Interactive mode
+
+`make run` launches a REPL around the agent loop. Every turn shares one
+conversation, which is checkpointed to a session file after each step so it can
+be resumed.
+
+- Type a task and press Enter: the agent works on it, then returns to the prompt.
+- `/compact` — force a compaction now (summarise the oldest turns).
+- `/clear` — wipe the conversation and delete the session file.
+- `/quit` (also `/exit` or `/q`) — save and exit; `/help` lists the commands.
+- Ctrl-c mid-run stops just that turn (state is saved) and returns to the
+  prompt; Ctrl-c at the prompt exits.
+
+The conversation is resumable because each turn continues the same in-memory
+history and is saved to disk. To enable this, set `SESSION_PATH` in
+`coding_agent/config.py` to a writable path; it defaults to `None`, which means
+`make run` writes nothing (and there is nothing to resume).
 
 ## Checks
 
@@ -62,8 +85,9 @@ make mrproper
 
 ## Configure
 
-- **Task** — the prompt is hardcoded in `__main__` at the bottom of `main.py`
-  (there is no CLI argument). Edit that variable to change what the agent does.
+- **Task** — the demo task is the `DEMO_TASK` string in `main.py` (used by
+  `make demo`). With `make run` the task is whatever you type at the prompt, so
+  there is nothing to hard-code unless you want a different demo.
 - **Model** — set `MODEL` in `coding_agent/config.py` to whatever your
   proxy serves (defaults to `local`).
 - **Endpoint** — the base URL is `BASE_URL` in `coding_agent/config.py`; point
@@ -100,8 +124,12 @@ make mrproper
   - `config.py` — OpenAI client, endpoint (`BASE_URL`), `MODEL`, and agent
     tunables (`SYSTEM_PROMPT`, `max_steps`, `run_shell` timeout).
   - `tools.py` — tool definitions and the local tool implementations.
-  - `agent.py` — the agent loop (`run_agent`).
-- `main.py` — thin entry point with the hardcoded demo task.
+  - `agent.py` — the agent loop (`run_agent`), compaction, and session
+    save/restore.
+  - `interactive.py` — the REPL driver (`run_interactive`) wrapping the loop,
+    with `/compact`, `/clear`, and ctrl-c handling.
+- `main.py` — thin entry point: dispatches `make demo` (`--demo`, one task,
+  fresh) vs the interactive REPL (`make run`, resume-always).
 - `Makefile` — `make run` (bootstrap venv + run), `make check` (format + lint +
   type-check), and `make mrproper` (delete venv and temp files).
 - `ruff.toml` — ruff config (line length 120, rules E/F/I).
