@@ -6,7 +6,12 @@ from typing import Any
 from rich.console import Console
 from rich.markdown import Markdown
 
+from coding_agent import context
 from coding_agent.config import (
+    COMPACTION_KEEP_RECENT,
+    COMPACTION_MARGIN,
+    COMPACTION_SUMMARY_HINT,
+    MAX_CONTEXT,
     MAX_STEPS,
     MODEL,
     REASONING_EFFORT,
@@ -64,14 +69,17 @@ def _msg_tool_calls(msg: Any) -> list[dict[str, Any]]:
     return [{"id": tc.id, "name": tc.function.name, "arguments": tc.function.arguments} for tc in msg.tool_calls or []]
 
 
-def _stream_step(messages: list[Any]) -> dict:
+def _stream_step(messages: list[Any]) -> tuple[dict, tuple[int, int | None, str | None] | None]:
     """Drive one request as an SSE stream, rendering reasoning live.
 
     The local proxy streams reasoning per token via `delta.reasoning_content`
     (the same field the non-streaming message exposes) and content/tool calls as
     deltas. Tool calls accumulate by their `index` because the name and arguments
-    arrive across several chunks. Returns a dict-shaped assistant message, as the
-    OpenAI API expects one in the conversation history.
+    arrive across several chunks. Returns a dict-shaped assistant message (as the
+    OpenAI API expects one in the conversation history) plus, when the proxy
+    streams usage, a ``(used, prompt_tokens, model_id)`` snapshot (see
+    :func:`context.estimate_usage_from_last`) so the loop can display an exact
+    count; ``None`` when no usage was streamed.
     """
     # NOTE: attribute access only. Calling model_dump() on each streamed chunk
     # segfaults this SDK's pydantic v2 build (extra-allow fields); getattr is
@@ -87,11 +95,28 @@ def _stream_step(messages: list[Any]) -> dict:
     content_parts: list[str] = []
     tool_calls: dict[int, dict] = {}
     streamed_label = False
+    usage: tuple[int, int | None, str | None] | None = None
     try:
         for chunk in stream:
             if not getattr(chunk, "choices", None):
                 continue
             delta = chunk.choices[0].delta
+            chunk_usage = getattr(delta, "usage", None)
+            if chunk_usage is not None:
+                # Usage lands in the final chunk; keep the latest snapshot so we
+                # report the completed call's prompt + completion totals.
+                prompt = getattr(chunk_usage, "prompt_tokens", None)
+                completion = getattr(chunk_usage, "completion_tokens", None)
+                total = getattr(chunk_usage, "total_tokens", None)
+                if total is not None:
+                    used = total
+                elif completion is not None:
+                    used = (prompt or 0) + completion
+                elif prompt is not None:
+                    used = prompt
+                else:
+                    used = 0
+                usage = (used, prompt, MODEL)
             reasoning = getattr(delta, "reasoning_content", None)
             if reasoning:
                 # Stream it live as it is generated, dim like the non-stream block,
@@ -130,7 +155,48 @@ def _stream_step(messages: list[Any]) -> dict:
             }
             for tc in tool_calls.values()
         ]
-    return msg
+    return msg, usage
+
+
+# --------------------------------------------------------------------------- #
+# Compaction                                                                   #
+# --------------------------------------------------------------------------- #
+def _summarise(history: list[Any]) -> str:
+    """Ask the model to summarise ``history`` (used by compaction).
+
+    Non-streaming is fine here; returns the summary text, or ``""`` when the
+    model fails to produce one. A module-level function so tests can inject a
+    fake summariser via ``monkeypatch``.
+    """
+    if STREAM:
+        summary_msg, _usage = _stream_step(history)
+    else:
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=history,
+            extra_body={"reasoning_effort": REASONING_EFFORT},
+        )
+        summary_msg = response.choices[0].message
+    content = summary_msg.get("content") if isinstance(summary_msg, dict) else getattr(summary_msg, "content", None)
+    return content or ""
+
+
+def _compact_messages(messages: list[Any], summarise) -> list[Any]:
+    """Summarise the oldest slice, keeping the most recent messages verbatim.
+
+    ``summarise(history) -> str`` is injected so tests can drive this without an
+    LLM. Returns a new list ``[{system: summary}, *keep]``; returns ``messages``
+    unchanged when there is nothing to summarise or the summary is empty.
+    """
+    n = max(0, len(messages) - COMPACTION_KEEP_RECENT)
+    summary_slice = messages[:n]
+    keep = messages[n:]
+    if not summary_slice:
+        return messages
+    summary = summarise([{"role": "system", "content": COMPACTION_SUMMARY_HINT}, *summary_slice])
+    if not summary or not summary.strip():
+        return messages
+    return [{"role": "system", "content": summary}, *keep]
 
 
 # --------------------------------------------------------------------------- #
@@ -144,7 +210,9 @@ def _message_to_dict(msg: Any) -> dict:
     through JSON and can be fed back to the API on resume.
     """
     if isinstance(msg, dict):
-        return msg
+        # Drop any internal-only keys (e.g. the usage snapshot a streamed step
+        # carries) so only real conversation entries are persisted.
+        return {key: value for key, value in msg.items() if not key.startswith("_")}
     entry: dict[str, Any] = {"role": "assistant", "content": getattr(msg, "content", None)}
     tool_calls = getattr(msg, "tool_calls", None)
     if tool_calls:
@@ -188,12 +256,18 @@ def run_agent(
     *,
     session_path: str | None = None,
     initial_messages: list[dict[str, Any]] | None = None,
+    max_context: int | None = None,
+    encoding: Any | None = None,
 ) -> None:
     """Drive the agent until the model stops requesting tools (or max_steps).
 
     When ``session_path`` is given the conversation is checkpointed after every
     step and on completion, so an interrupted run (or one that hits the step
     cap) can be continued with :func:`resume_session`.
+
+    ``max_context`` / ``encoding`` are resolved lazily here from ``config`` (and,
+    when ``max_context`` is ``None``, from the model registry) so the caller stays
+    thin and the existing call sites need no changes.
     """
     if initial_messages is not None:
         messages: list[Any] = initial_messages
@@ -213,6 +287,42 @@ def run_agent(
     # checkpoint below only needs it for logging/replay, so pin it to a str.
     active_task: str = task or ""
 
+    # Resolve the context window and tokenizer once. A concrete configured cap
+    # is authoritative; None opts into fetching the window from the model
+    # registry. `resolve_max_context` never raises.
+    enc = context.get_encoding() if encoding is None else encoding
+    # A None `max_context` means "use the configured cap"; only a concrete value
+    # passed by a caller overrides it. (Passing None straight to `resolve_max_context`
+    # would opt into a model fetch, which is not the default behaviour.)
+    resolved_max, fetched = context.resolve_max_context(max_context if max_context is not None else MAX_CONTEXT, client)
+    if resolved_max is None:
+        console.print("[dim]context window: uncapped — showing token counts only[/]")
+    elif not fetched:
+        console.print(f"[dim]context window: {resolved_max:,} tokens (fallback; model didn't report one)[/]")
+
+    # Per-step context display + compaction, living inside the loop so they see
+    # the full history that will be sent on the next call. `last_used` /
+    # `last_prompt_tokens` / `last_model_id` carry the most recent usage snapshot
+    # so later steps can show an exact prompt-token number even when the current
+    # step didn't stream usage.
+    last_used: int | None = None
+    last_prompt_tokens: int | None = None
+    last_model_id: str | None = None
+
+    def _context_used(usage: tuple[int, int | None, str | None] | None) -> int:
+        nonlocal last_used, last_prompt_tokens, last_model_id
+        if usage is not None:
+            used, prompt, model_id = usage
+            last_used = used
+            last_prompt_tokens = prompt
+            last_model_id = model_id
+        if last_used is not None:
+            return last_used
+        # No usage yet (first step, or a proxy that didn't stream it): count the
+        # whole conversation as a best-effort fallback.
+        last_used = context.count_context_tokens(messages, enc)
+        return last_used
+
     # Checkpoint the conversation for resume when a session path was requested.
     # A nested helper (rather than inline `is not None` guards) keeps the call
     # sites clean and the narrowing honest.
@@ -228,7 +338,9 @@ def run_agent(
 
     for step in range(max_steps):
         if STREAM:
-            msg: Any = _stream_step(messages)
+            step_result = _stream_step(messages)
+            msg: Any = step_result[0]
+            usage = step_result[1]
         else:
             response = client.chat.completions.create(
                 model=MODEL,
@@ -237,6 +349,7 @@ def run_agent(
                 extra_body={"reasoning_effort": REASONING_EFFORT},
             )
             msg = response.choices[0].message
+            usage = context.estimate_usage_from_last(response)
             # Show the model's internal reasoning when the proxy streams it. The
             # field isn't in this SDK's static types, so read it off the model.
             reasoning = getattr(msg, "reasoning_content", None)
@@ -248,6 +361,9 @@ def run_agent(
         # If the model didn't call a tool, it's finished and replying to the user.
         tool_calls = _msg_tool_calls(msg)
         if not tool_calls:
+            console.print(
+                context.format_context_line(_context_used(usage), resolved_max, COMPACTION_MARGIN, last_model_id)
+            )
             _checkpoint(messages)
             content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
             if content:
@@ -270,6 +386,19 @@ def run_agent(
                     "content": result,
                 }
             )
+
+        # Display the running count, then compact if we've breached the margin.
+        used = _context_used(usage)
+        console.print(context.format_context_line(used, resolved_max, COMPACTION_MARGIN, last_model_id))
+        if resolved_max and resolved_max > 0 and used > resolved_max - COMPACTION_MARGIN:
+            compacted = _compact_messages(messages, _summarise)
+            if compacted is not messages:
+                before = used
+                messages[:] = compacted
+                after = context.count_context_tokens(messages, enc)
+                last_used = after
+                last_prompt_tokens = None
+                console.print(f"[yellow]compacted: {before:,} → {after:,} tokens[/]")
 
         _checkpoint(messages)
 

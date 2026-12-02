@@ -59,6 +59,33 @@ DIAG_MAX_RESULTS = 50
 # recover from interruptions or to continue past the step cap.
 SESSION_PATH: str | None = None
 
+# --- Compaction / context window -------------------------------------------
+# The running conversation is counted in tokens (see coding_agent/context.py).
+# When the running count reaches MAX_CONTEXT - COMPACTION_MARGIN, the oldest
+# part of the conversation is summarised and replaced so the agent can keep
+# working past the cap.
+#
+# MAX_CONTEXT (int | None): the model's context window in tokens. A concrete
+# value (the default 200_000) is the authoritative cap; set None to fetch the
+# window from the model registry via `client.models.list()` at start, falling
+# back to no cap if the proxy can't report it. 0 disables compaction (pure token
+# counting).
+MAX_CONTEXT = 200_000
+# Tokens of head-room kept below the ceiling before compaction fires. This is
+# the single trigger: compaction fires once the running count reaches
+# MAX_CONTEXT - COMPACTION_MARGIN (e.g. 200_000 - 32_000 = 168_000). It is the
+# value the task explicitly asks to be configurable.
+COMPACTION_MARGIN = 32_000
+# One-line prompt used to ask the model to summarise the old context.
+COMPACTION_SUMMARY_HINT = (
+    "Summarise the following conversation in enough detail that a "
+    "coding agent could continue the work without the original text. "
+    "Keep code, file paths, and decisions."
+)
+# Number of the most recent messages to keep verbatim around a summary so the
+# recent context stays exact after compaction.
+COMPACTION_KEEP_RECENT = 6
+
 # OpenAI-compatible client.
 client = OpenAI(
     base_url=BASE_URL,

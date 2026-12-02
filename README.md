@@ -70,6 +70,10 @@ make mrproper
   it at your server.
 - **Behavior** — the step cap (`max_steps`, default 10) and the `run_shell`
   timeout (`SHELL_TIMEOUT`, 240s) are also in `coding_agent/config.py`.
+- **Context window** — the agent prints its running token count after every step
+  and auto-compacts (summarises the oldest turns) before it runs out of context.
+  The cap (`MAX_CONTEXT`) and the trigger margin (`COMPACTION_MARGIN`, 32k) are
+  tuned in `coding_agent/config.py`.
 
 ## Tools available to the agent
 
