@@ -50,3 +50,5 @@ mrproper:
 	find . -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
 	find . -name '*.bak' -type f -exec rm -f {} + 2>/dev/null || true
 	rm -rf ./.venv
+	rm -f fib.py test_fib.py
+	rm -f .agent_scratchpad.md
