@@ -753,7 +753,9 @@ def _diag_env() -> dict:
     """Env for checker subprocesses, with the current interpreter's bin dir on
     PATH so ruff/ty (installed alongside the agent) are found."""
     env = dict(os.environ)
-    bin_dir = os.path.dirname(os.path.realpath(sys.executable))
+    # Use abspath (not realpath) so a venv whose `python` symlink points at the
+    # system interpreter still resolves to the venv's bin dir on PATH.
+    bin_dir = os.path.dirname(os.path.abspath(sys.executable))
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     return env
 
