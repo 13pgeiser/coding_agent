@@ -51,4 +51,4 @@ mrproper:
 	find . -name '*.bak' -type f -exec rm -f {} + 2>/dev/null || true
 	rm -rf ./.venv
 	rm -f fib.py test_fib.py
-	rm -f .agent_scratchpad.md
+	rm -f .agent_scratchpad.md .agent_session.json
