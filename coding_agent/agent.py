@@ -54,6 +54,33 @@ def _render_tool_call(step: int, func_name: str, func_args: dict[str, Any]) -> N
     console.print_json(data=collapsed)
 
 
+def _render_tool_result(step: int, func_name: str, result: str) -> None:
+    """Show a tool's stdout/result so a transcript/ log has it, not just the request.
+
+    ``execute_tool`` returns the result but the loop only fed it to the model;
+    printing it here is what lets a human (or a saved replay) see command output
+    in the console. Errors are rendered like a short inline block; anything else
+    is shown verbatim, capped so a huge result can't flood the terminal.
+    """
+    console.rule(f"[bold green]{func_name}[/]  \u2022  Result")
+    body = result.strip()
+    if body.startswith("Error"):
+        console.print(f"[red]{body}[/]")
+    else:
+        _render_tool_result_block(body)
+
+
+def _render_tool_result_block(body: str) -> None:
+    """Print a tool-result body with a max-lines cap so it can't flood output."""
+    max_lines = 200
+    lines = body.splitlines()
+    shown = lines[:max_lines]
+    extra = len(lines) - len(shown)
+    console.print("\n".join(shown), soft_wrap=True)
+    if extra > 0:
+        console.print(f"[dim]... (capped at {max_lines} lines; {extra} more)[/]")
+
+
 def _render_done(content: str) -> None:
     """Render the model's final, tool-free reply as Markdown."""
     console.print(Markdown(content.strip()))
@@ -453,6 +480,7 @@ def run_agent(
             _render_tool_call(step + 1, tool_call["name"], func_args)
 
             result = execute_tool(tool_call["name"], func_args)
+            _render_tool_result(step + 1, tool_call["name"], result)
 
             # Feed the tool output back into the conversation history.
             messages.append(

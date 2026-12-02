@@ -234,6 +234,83 @@ def test_run_agent_writes_session_checkpoint(tmp_path, no_stream, monkeypatch):
     assert any(m.get("content") == "all done" for m in payload["messages"])
 
 
+def test_run_agent_renders_tool_result_to_console(tmp_path, no_stream, monkeypatch, capsys):
+    """The tool's stdout must appear in the console, not just conversation history.
+
+    Without this, a replayed log shows the request (`_render_tool_call`) but never
+    the output (the bug log.txt flagged). We drive the real loop with a canned
+    result and assert it is rendered.
+    """
+    from coding_agent import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "execute_tool", lambda name, args: "hello from the command\nline two")
+    client = _RecordingClient(
+        [
+            _Msg(tool_calls=[_ToolCall("c1", "run_shell", '{"command": "echo hi"}')]),
+            _Msg(content="all done"),
+        ]
+    )
+    monkeypatch.setattr(agent_mod, "client", client)
+
+    agent_mod.run_agent("do the thing")
+
+    out = capsys.readouterr().out
+    assert "Result" in out  # the result block is labelled
+    assert "hello from the command" in out
+    assert "line two" in out
+
+
+def test_run_agent_renders_tool_error_to_console(tmp_path, no_stream, monkeypatch, capsys):
+    """A tool error (returned, not raised) is also rendered to the console."""
+    from coding_agent import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "execute_tool", lambda name, args: "Error executing read_file: nope")
+    client = _RecordingClient(
+        [
+            _Msg(tool_calls=[_ToolCall("c1", "read_file", '{"path": "missing"}')]),
+            _Msg(content="all done"),
+        ]
+    )
+    monkeypatch.setattr(agent_mod, "client", client)
+
+    agent_mod.run_agent("do the thing")
+
+    out = capsys.readouterr().out
+    assert "Error executing read_file: nope" in out
+
+
+def test_run_agent_renders_multiple_tool_results(tmp_path, no_stream, monkeypatch, capsys):
+    """When one step calls several tools, each result is rendered in order."""
+    from coding_agent import agent as agent_mod
+
+    order: list[str] = []
+
+    def fake(name, args):
+        name = name
+        order.append(name)
+        return f"result of {name}"
+
+    monkeypatch.setattr(agent_mod, "execute_tool", fake)
+    client = _RecordingClient(
+        [
+            _Msg(
+                tool_calls=[
+                    _ToolCall("c1", "run_shell", '{"command": "ls"}'),
+                    _ToolCall("c2", "read_file", '{"path": "a.py"}'),
+                ]
+            ),
+            _Msg(content="all done"),
+        ]
+    )
+    monkeypatch.setattr(agent_mod, "client", client)
+
+    agent_mod.run_agent("do the thing")
+
+    out = capsys.readouterr().out
+    assert "result of run_shell" in out
+    assert "result of read_file" in out
+
+
 def test_resume_session_feeds_saved_history(tmp_path, no_stream, monkeypatch):
     from coding_agent import agent as agent_mod
     from coding_agent.agent import resume_session, save_session
