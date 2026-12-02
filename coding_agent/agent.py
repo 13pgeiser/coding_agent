@@ -271,10 +271,13 @@ def run_agent(
     """
     if initial_messages is not None:
         messages: list[Any] = initial_messages
-        task = next(
-            (m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "user"),
-            task or "",
-        )
+        # Show the most recent user turn as the resume label (not the first), so
+        # a resumed or multi-turn interactive session reports the task actually
+        # being continued.
+        user_contents = [
+            m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "user" and m.get("content")
+        ]
+        task = user_contents[-1] if user_contents else (task or "")
         console.print(f"[bold]Resuming:[/] {task}\n")
     else:
         messages = [
