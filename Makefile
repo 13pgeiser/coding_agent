@@ -4,12 +4,13 @@ PYTHON := $(VENV)/bin/python
 # Default target: verify the codebase.
 .DEFAULT_GOAL := check
 
-.PHONY: help bootstrap check run test mrproper
+.PHONY: help bootstrap check run test demo mrproper
 
 ## Print this help.
 help:
 	@echo "make check       bootstrap the venv (if needed), then format + lint + type-check"
 	@echo "make run         bootstrap the venv (if needed), then run main.py"
+	@echo "make demo        bootstrap the venv (if needed), then run the fib demo task"
 	@echo "make test        bootstrap the venv (if needed), then run the unit tests"
 	@echo "make mrproper    delete the venv and other temporary files"
 
@@ -35,9 +36,13 @@ check: bootstrap
 test: bootstrap
 	$(PYTHON) -m pytest tests
 
-# Run the agent.
+# Run the agent (interactive: resumes any existing session, then a REPL loop).
 run: bootstrap
 	$(PYTHON) main.py
+
+# Run the fixed fib task once, fresh, and exit -- quick smoke test, no session.
+demo: bootstrap
+	$(PYTHON) main.py --demo
 
 # Remove the venv and all temporary build/cache artifacts.
 mrproper:
