@@ -119,5 +119,5 @@ def run_agent(task: str, max_steps: int = 100):
     print("\n[Stopped]: Reached maximum steps.")
 
 if __name__ == "__main__":
-    prompt = "Replace main.sh by a makefile with make run and make mrproper. Commit when you're done."
+    prompt = "Update the tools to support read_file (ranged), edit_file, glob, list_dir. Commit when you're done."
     run_agent(prompt)
