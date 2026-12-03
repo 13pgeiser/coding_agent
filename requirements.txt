@@ -1,7 +1,3 @@
 openai
 rich
 tiktoken
-ruff
-ty
-mdformat
-pytest
