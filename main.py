@@ -77,7 +77,7 @@ def execute_tool(name: str, args: dict) -> str:
         return f"Error executing {name}: {str(e)}"
 
 # 3. The Agent Loop
-def run_agent(task: str, max_steps: int = 10):
+def run_agent(task: str, max_steps: int = 100):
     messages = [
         {
             "role": "system",
@@ -119,5 +119,5 @@ def run_agent(task: str, max_steps: int = 10):
     print("\n[Stopped]: Reached maximum steps.")
 
 if __name__ == "__main__":
-    prompt = "Create a python script `fib.py` with a fibonacci function, write a unit test `test_fib.py`, and run pytest to verify it works."
+    prompt = "Replace main.sh by a makefile with make run and make mrproper. Commit when you're done."
     run_agent(prompt)

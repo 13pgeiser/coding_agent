@@ -30,7 +30,7 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
 - The task is **hardcoded** in `main.py` `__main__` as the `prompt` variable.
   Edit that variable to change what the agent does; there is no CLI argument.
 - The agent has three tools: `run_shell` (bash, 240s timeout), `write_file`, `read_file`.
-- Loop is capped at `max_steps=10`; stop when the model stops requesting tools.
+- Loop is capped at `max_steps=100`; stop when the model stops requesting tools.
 
 ## Structure
 
