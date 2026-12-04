@@ -133,4 +133,108 @@ TOOLS: list[ChatCompletionFunctionToolParam] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "append_file",
+            "description": "Append content to a file, creating it if it does not exist. Does not modify existing content.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path"},
+                    "content": {"type": "string", "description": "Content to append"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "multi_edit",
+            "description": "Apply multiple independent string replacements to a single file in one call. Each entry in 'edits' replaces the first occurrence of its 'old_string' with its 'new_string'; replacements are applied in order.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path"},
+                    "edits": {
+                        "type": "array",
+                        "description": "List of edits to apply, in order. Each replaces the first unique occurrence of 'old_string' with 'new_string'.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": {
+                                    "type": "string",
+                                    "description": "Exact text to find. Must be unique in the file.",
+                                },
+                                "new_string": {
+                                    "type": "string",
+                                    "description": "Replacement text.",
+                                },
+                            },
+                            "required": ["old_string", "new_string"],
+                        },
+                    },
+                },
+                "required": ["path", "edits"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "description": "Search file contents for a regex pattern, returning matching lines as 'path:line:content'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Regular expression to search for",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional base directory to search within (defaults to the current directory)",
+                    },
+                    "glob": {
+                        "type": "string",
+                        "description": "Optional glob limiting which files to search (defaults to '**/*')",
+                    },
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Delete a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to delete"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_patch",
+            "description": "Apply a unified-diff (diff/patch) to a file. The 'patch' text uses standard 'a/' and 'b/' file headers; the changes are written to 'path'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to patch"},
+                    "patch": {
+                        "type": "string",
+                        "description": "Unified diff (unified_69742) text to apply",
+                    },
+                },
+                "required": ["path", "patch"],
+            },
+        },
+    },
 ]

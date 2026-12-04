@@ -13,12 +13,17 @@ import os
 
 from coding_agent.tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
-# The six tools the agent exposes; kept in one place so the assertions below are
+# The tools the agent exposes; kept in one place so the assertions below are
 # the single source of truth for the expected tool set.
 EXPECTED_TOOLS = {
+    "apply_patch",
+    "append_file",
+    "delete_file",
     "edit_file",
     "glob",
+    "grep",
     "list_dir",
+    "multi_edit",
     "read_file",
     "run_shell",
     "write_file",
@@ -100,4 +105,9 @@ def test_tool_names_in_schema_order():
         "edit_file",
         "glob",
         "list_dir",
+        "append_file",
+        "multi_edit",
+        "grep",
+        "delete_file",
+        "apply_patch",
     ]

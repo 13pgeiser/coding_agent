@@ -7,9 +7,13 @@ format the agent loop expects.
 
 import glob as glob_module
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from typing import Any
+
+# Matches a unified-diff hunk header, e.g. ``@@ -1,3 +1,4 @@``.
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 # --------------------------------------------------------------------------- #
@@ -111,6 +115,161 @@ def _list_dir(args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _append_file(args: dict[str, Any]) -> str:
+    path = args["path"]
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(args["content"])
+    return f"Successfully appended {len(args['content'])} characters to {path}"
+
+
+def _multi_edit(args: dict[str, Any]) -> str:
+    path = args["path"]
+    edits = args.get("edits")
+    if not edits:
+        raise ValueError("multi_edit requires a non-empty 'edits' list")
+    with open(path, encoding="utf-8") as f:
+        content = f.read()
+    for i, edit in enumerate(edits, start=1):
+        old_string = edit.get("old_string")
+        new_string = edit.get("new_string")
+        if old_string is None or new_string is None:
+            raise ValueError(f"edit {i} requires 'old_string' and 'new_string'")
+        count = content.count(old_string)
+        if count == 0:
+            raise ValueError(f"old_string not found in {path}")
+        if count > 1:
+            raise ValueError(
+                f"old_string found {count} times in {path}; it must be unique"
+            )
+        content = content.replace(old_string, new_string, 1)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return f"Successfully applied {len(edits)} edit(s) to {path}"
+
+
+def _grep(args: dict[str, Any]) -> str:
+    pattern = args["pattern"]
+    base = args.get("path") or "."
+    glob_pattern = args.get("glob") or "**/*"
+    compiled = re.compile(pattern)
+    full_pattern = _resolve_pattern(glob_pattern, base)
+    matches = sorted(glob_module.glob(full_pattern, recursive=True))
+    hits: list[str] = []
+    for path in matches:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for lineno, line in enumerate(f, start=1):
+                    if compiled.search(line):
+                        hits.append(f"{path}:{lineno}:{line.rstrip(chr(10))}")
+        except OSError:
+            continue
+    if not hits:
+        return f"No matches for pattern {pattern!r}"
+    return "\n".join(hits)
+
+
+def _delete_file(args: dict[str, Any]) -> str:
+    path = args["path"]
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"no such file: {path}")
+    os.remove(path)
+    return f"Successfully deleted {path}"
+
+
+def _apply_patch(args: dict[str, Any]) -> str:
+    path = args["path"]
+    patch = args["patch"]
+    with open(path, encoding="utf-8") as f:
+        original = f.read()
+    result = _apply_unified_diff(original, patch)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(result)
+    return f"Successfully applied patch to {path}"
+
+
+def _apply_unified_diff(original: str, patch: str) -> str:
+    """Apply a minimal unified-diff ``patch`` to ``original`` text.
+
+    Supports the standard ``@@ -a,b +c,d @@`` hunk headers with context,
+    removal (``-``), and addition (``+``) lines. Raises ``ValueError`` when a
+    hunk does not line up with the current file contents.
+    """
+    lines = original.splitlines(keepends=True)
+    patch_lines = patch.splitlines()
+    out: list[str] = []
+    src_idx = 0
+    patch_idx = 0
+    n = len(patch_lines)
+
+    while patch_idx < n:
+        header = patch_lines[patch_idx]
+        if not header.startswith("@@"):
+            patch_idx += 1
+            continue
+        m = _HUNK_RE.match(header)
+        if not m:
+            raise ValueError(f"Unparseable hunk header: {header!r}")
+        old_start = int(m.group(1)) - 1
+        old_count = int(m.group(2)) if m.group(2) is not None else 1
+        patch_idx += 1
+
+        # Copy any skipped context lines before this hunk.
+        while src_idx < old_start:
+            out.append(lines[src_idx])
+            src_idx += 1
+
+        consumed = 0
+        while patch_idx < n:
+            cur = patch_lines[patch_idx]
+            if cur.startswith(("@@", "--- ", "+++ ")):
+                break
+            if cur.startswith("\\"):
+                patch_idx += 1
+                continue
+            if cur.startswith("-"):
+                _assert_match(lines, src_idx, cur[1:])
+                src_idx += 1
+                consumed += 1
+                patch_idx += 1
+            elif cur.startswith("+"):
+                added = cur[1:]
+                if not added.endswith("\n"):
+                    added += "\n"
+                out.append(added)
+                patch_idx += 1
+            else:  # context line (leading space, or unspaced)
+                _assert_match(lines, src_idx, cur.removeprefix(" "))
+                out.append(lines[src_idx])
+                src_idx += 1
+                consumed += 1
+                patch_idx += 1
+        if consumed != old_count:
+            raise ValueError(
+                f"Hunk expects {old_count} original line(s) but consumed {consumed}"
+            )
+
+    out.extend(lines[src_idx:])
+    result = "".join(out)
+    # Preserve the original file's trailing-newline state: a file that had no
+    # trailing newline should not gain one just because its final line changed.
+    if original and not original.endswith("\n") and result.endswith("\n"):
+        result = result[:-1]
+    return result
+
+
+def _assert_match(lines: list[str], idx: int, expected: str) -> None:
+    """Assert that ``lines[idx]`` (minus trailing newline) equals ``expected``."""
+    if idx >= len(lines):
+        raise ValueError(f"expected line {idx + 1} but file ended")
+    actual = lines[idx].rstrip("\n")
+    if actual != expected:
+        raise ValueError(
+            f"line {idx + 1} mismatch: expected {expected!r}, got {actual!r}"
+        )
+
+
 # --------------------------------------------------------------------------- #
 # Dispatch table (built after the implementations so the names resolve)
 # --------------------------------------------------------------------------- #
@@ -121,6 +280,11 @@ TOOL_FUNCTIONS: dict[str, Callable[[dict[str, Any]], str]] = {
     "edit_file": _edit_file,
     "glob": _glob,
     "list_dir": _list_dir,
+    "append_file": _append_file,
+    "multi_edit": _multi_edit,
+    "grep": _grep,
+    "delete_file": _delete_file,
+    "apply_patch": _apply_patch,
 }
 
 

@@ -9,9 +9,14 @@ import os
 import pytest
 
 from coding_agent.tools.impl import (
+    _append_file,
+    _apply_patch,
+    _delete_file,
     _edit_file,
     _glob,
+    _grep,
     _list_dir,
+    _multi_edit,
     _read_file,
     _read_range,
     _resolve_pattern,
@@ -208,6 +213,180 @@ class TestListDir:
 
     def test_empty_dir(self, tmp_path):
         assert "is empty" in _list_dir({"path": str(tmp_path)})
+
+
+class TestAppendFile:
+    def test_appends_to_existing_file(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\n")
+        out = _append_file({"path": str(path), "content": "b\n"})
+        assert out == f"Successfully appended 2 characters to {path}"
+        assert path.read_text() == "a\nb\n"
+
+    def test_creates_missing_file(self, tmp_path):
+        path = tmp_path / "new.txt"
+        _append_file({"path": str(path), "content": "x"})
+        assert path.read_text() == "x"
+
+    def test_missing_path_normalized(self, tmp_path):
+        # Appending to a directory path fails and is surfaced by execute_tool.
+        out = execute_tool("append_file", {"path": str(tmp_path), "content": "x"})
+        assert out.startswith("Error executing append_file:")
+
+
+class TestMultiEdit:
+    def test_multiple_replacements(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\nb\nc\n")
+        out = _multi_edit(
+            {
+                "path": str(path),
+                "edits": [
+                    {"old_string": "a", "new_string": "A"},
+                    {"old_string": "c", "new_string": "C"},
+                ],
+            }
+        )
+        assert "2 edit" in out
+        assert path.read_text() == "A\nb\nC\n"
+
+    def test_last_replacement_wins(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("x\n")
+        _multi_edit(
+            {
+                "path": str(path),
+                "edits": [
+                    {"old_string": "x", "new_string": "y"},
+                    {"old_string": "y", "new_string": "z"},
+                ],
+            }
+        )
+        assert path.read_text() == "z\n"
+
+    def test_missing_string_raises(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\n")
+        out = execute_tool(
+            "multi_edit",
+            {"path": str(path), "edits": [{"old_string": "z", "new_string": "x"}]},
+        )
+        assert "not found" in out
+
+    def test_non_unique_raises(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("dup\ndup\n")
+        out = execute_tool(
+            "multi_edit",
+            {"path": str(path), "edits": [{"old_string": "dup", "new_string": "x"}]},
+        )
+        assert "unique" in out
+
+    def test_empty_edits_raises(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\n")
+        out = execute_tool("multi_edit", {"path": str(path), "edits": []})
+        assert "non-empty" in out
+
+
+class TestGrep:
+    @pytest.fixture
+    def repo(self, tmp_path):
+        (tmp_path / "a.py").write_text("alpha\nbeta\ngamma\n")
+        (tmp_path / "b.txt").write_text("no hits here\n")
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / "c.py").write_text("beta in sub\n")
+        return tmp_path
+
+    def test_finds_matching_lines(self, repo):
+        out = _grep({"pattern": "beta", "path": str(repo)})
+        assert f"{repo}/a.py:2:beta" in out
+        assert f"{repo}/sub/c.py:1:beta in sub" in out
+        assert "b.txt" not in out
+
+    def test_regex_class(self, repo):
+        out = _grep({"pattern": "^[ab]", "path": str(repo)})
+        assert f"{repo}/a.py:1:alpha" in out
+        assert f"{repo}/a.py:2:beta" in out
+
+    def test_glob_limits_files(self, repo):
+        out = _grep({"pattern": "beta", "path": str(repo), "glob": "a.py"})
+        assert f"{repo}/a.py:2:beta" in out
+        assert "sub/c.py" not in out
+
+    def test_no_matches(self, repo):
+        out = _grep({"pattern": "zzz", "path": str(repo)})
+        assert "No matches" in out
+
+    def test_missing_path_has_no_matches(self, tmp_path):
+        out = _grep({"pattern": "x", "path": str(tmp_path / "nope")})
+        assert "No matches" in out
+
+
+class TestDeleteFile:
+    def test_deletes_file(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("x")
+        out = _delete_file({"path": str(path)})
+        assert out == f"Successfully deleted {path}"
+        assert not path.exists()
+
+    def test_missing_file_raises(self, tmp_path):
+        out = execute_tool("delete_file", {"path": str(tmp_path / "nope")})
+        assert out.startswith("Error executing delete_file:")
+
+
+class TestApplyPatch:
+    def test_single_line_replacement(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("line1\nline2\nline3\n")
+        patch = (
+            "--- a/f.txt\n"
+            "+++ b/f.txt\n"
+            "@@ -1,3 +1,3 @@\n"
+            " line1\n"
+            "-line2\n"
+            "+LINE2\n"
+            " line3\n"
+        )
+        out = _apply_patch({"path": str(path), "patch": patch})
+        assert out == f"Successfully applied patch to {path}"
+        assert path.read_text() == "line1\nLINE2\nline3\n"
+
+    def test_add_and_remove_lines(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\nb\nc\n")
+        patch = "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,4 @@\n a\n-b\n+B\n+C2\n c\n"
+        _apply_patch({"path": str(path), "patch": patch})
+        assert path.read_text() == "a\nB\nC2\nc\n"
+
+    def test_addition_at_start(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\nb\n")
+        patch = "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n+X\n a\n b\n"
+        _apply_patch({"path": str(path), "patch": patch})
+        assert path.read_text() == "X\na\nb\n"
+
+    def test_no_trailing_newline_preserved(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\nb")  # no trailing newline
+        patch = "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n"
+        _apply_patch({"path": str(path), "patch": patch})
+        assert path.read_text() == "a\nB"
+
+    def test_context_mismatch_raises(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\nb\n")
+        patch = "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n z\n-b\n+B\n"
+        out = execute_tool("apply_patch", {"path": str(path), "patch": patch})
+        assert "mismatch" in out
+
+    def test_bad_header_raises(self, tmp_path):
+        path = tmp_path / "f.txt"
+        path.write_text("a\n")
+        out = execute_tool("apply_patch", {"path": str(path), "patch": "@@ bad header"})
+        assert "Unparseable" in out
 
 
 class TestRunShell:

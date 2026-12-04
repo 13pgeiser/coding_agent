@@ -93,13 +93,18 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
 - The task is **hardcoded** in `coding_agent/cli.py` as `DEFAULT_PROMPT` (run via
   `main.py`, `make run`, or `python -m coding_agent`). Edit `DEFAULT_PROMPT` to
   change what the agent does; there is no CLI argument.
-- The agent has six tools:
+- The agent has eleven tools:
   - `run_shell` (bash, 240s timeout)
   - `write_file` (write/overwrite a file, creating parent dirs)
   - `read_file` (read a file, optionally a 1-indexed `start_line`..`end_line` range)
   - `edit_file` (replace a unique `old_string` with `new_string`, or replace a line range)
   - `glob` (find files matching a glob pattern, optionally under a `path`)
   - `list_dir` (list a directory, marking dirs vs files)
+  - `append_file` (append content to a file, creating it if it does not exist)
+  - `multi_edit` (apply multiple unique `old_string` -> `new_string` replacements to a file in one call)
+  - `grep` (search file contents for a regex, returning `path:line:content` per match)
+  - `delete_file` (delete a file)
+  - `apply_patch` (apply a unified-diff patch to a file)
 - Loop is capped at `max_steps=100`; stop when the model stops requesting tools.
 
 ## Structure
