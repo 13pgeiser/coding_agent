@@ -19,7 +19,9 @@ def test_base_url():
 
 
 def test_model():
-    assert config.MODEL.strip()
+    # ``config.py:MODEL`` may be None (auto-discovery) or a specific, non-empty
+    # string (ask the proxy for that model).
+    assert config.MODEL is None or config.MODEL.strip()
 
 
 def test_client_is_openai_instance():

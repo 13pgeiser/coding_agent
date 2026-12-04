@@ -17,7 +17,7 @@ from .config import (
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
-from .proxy import resolve_max_context, supports_reasoning
+from .proxy import resolve_max_context, resolve_model, supports_reasoning
 from .tokenizer import count_tokens, tokens_in_messages
 from .tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
@@ -36,6 +36,7 @@ __all__ = [
     "execute_tool",
     "main",
     "resolve_max_context",
+    "resolve_model",
     "run_agent",
     "supports_reasoning",
     "tokens_in_messages",

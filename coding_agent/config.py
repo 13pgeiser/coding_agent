@@ -15,8 +15,15 @@ BASE_URL = "http://localhost:9931/v1"
 # The API key is only required by the SDK; it is ignored by the local proxy.
 API_KEY = "ignored-locally"
 
-# The model name must match what the local proxy exposes at ``base_url``.
-MODEL = "ornith-1.5:35b-a3b"
+# The model name to request from the proxy.
+#
+# Set this to a specific string to ask the proxy for that model, or to ``None``
+# to *auto-discover*: when ``None`` the loop asks the proxy which model(s) it
+# exposes and uses the first (see ``coding_agent.proxy.resolve_model``), so it
+# runs against whatever proxy is running at ``base_url`` without a hardcoded
+# name. ``None`` is the default -- auto-discovery is the whole point of talking
+# to a local proxy rather than a hosted API.
+MODEL: str | None = None
 
 # Reasoning effort for models that expose it (e.g. OpenAI o-series / dedicated
 # reasoning models). Sent to the proxy only when the model reports that it

@@ -196,6 +196,28 @@ spent it compacts (compressing older turns) before requesting the next step.
   `tokens_in_messages`) and compaction (`coding_agent/compaction.py`) are
   exposed from the package namespace.
 
+## Model discovery
+
+The model the loop requests is **discovered, not hard-coded**, unless you ask
+for a specific one. In `config.py:MODEL`:
+
+- `None` (the **default**) means *auto-discovery*: the loop asks the proxy which
+  model(s) it exposes and uses the **first** one, so it runs against whatever
+  proxy is running at `base_url` without a hardcoded name.
+- A specific string asks the proxy for that model, matched first exactly, then
+  case/whitespace-insensitively, then as a substring (so a nickname that differs
+  from the proxy's exposed id still resolves) -- and, as a last resort, falls
+  back to the first exposed model if nothing matches.
+
+The discovery functions in `coding_agent/proxy.py` honour this: `resolve_model`
+returns the configured model (or the first exposed one when `MODEL` is `None`),
+and `resolve_max_context` / `supports_reasoning` take the resolved model name so
+they all read off the *same* model. The loop calls each once, up front, and
+threads the name through `_run_completion` and compaction (so the summarization
+call in `coding_agent/compaction.py` uses the resolved model too). The resolved
+model name is printed to the console as a dim `[dim]Proxy[/dim]` status line up
+front, so you always see which model the loop locked onto.
+
 ## Structure
 
 The Python code lives in the `coding_agent` package; `main.py` is just a thin
@@ -204,8 +226,8 @@ entry point that runs the agent on the hardcoded task.
 ```
 coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
-├── config.py        # OpenAI client, base URL, model, compaction margin (proxy settings)
-├── proxy.py         # discover the proxy's context window / reasoning support
+├── config.py        # OpenAI client, base URL, model (auto-discoverable), compaction margin (proxy settings)
+├── proxy.py         # discover the proxy's context window / reasoning support / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
 ├── compaction.py    # conversation compaction + strategy scoring (compact_conversation)
 ├── agent.py         # the hand-rolled tool-calling loop (run_agent) + Rich console output

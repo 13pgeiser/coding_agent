@@ -26,8 +26,8 @@ _STUB_REASONING = False
 @pytest.fixture(autouse=True)
 def stub_discovery(monkeypatch):
     """Prevent the loop from listing the proxy's models during agent tests."""
-    monkeypatch.setattr(proxy, "resolve_max_context", lambda: _STUB_CONTEXT)
-    monkeypatch.setattr(proxy, "supports_reasoning", lambda: _STUB_REASONING)
+    monkeypatch.setattr(proxy, "resolve_max_context", lambda model=None: _STUB_CONTEXT)
+    monkeypatch.setattr(proxy, "supports_reasoning", lambda model=None: _STUB_REASONING)
 
 
 def test_system_prompt_nonempty():
@@ -44,7 +44,7 @@ def test_reports_discovered_context_window(capsys, monkeypatch):
 
 def test_reasoning_effort_when_supported(capsys, monkeypatch):
     """``reasoning_effort: <effort>`` is reported only when supported."""
-    monkeypatch.setattr(proxy, "supports_reasoning", lambda: True)
+    monkeypatch.setattr(proxy, "supports_reasoning", lambda model=None: True)
     _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
     run_agent("task")
     out = capsys.readouterr().out
@@ -124,7 +124,7 @@ def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
     message = _message(tool_calls=[_tool_call("c1", "run_shell")])
     calls = {"n": 0}
 
-    def _fake(messages, reasoning_effort, console=None):
+    def _fake(messages, reasoning_effort, console=None, model=None):
         # Only the first completion (which requests the tool call) is allowed;
         # any further one would be the doomed request the fix must avoid.
         if calls["n"] > 0:
@@ -239,7 +239,7 @@ def _install_completion(monkeypatch, completions):
     """
     sequence = list(completions)
 
-    def _fake(messages, reasoning_effort, console=None):
+    def _fake(messages, reasoning_effort, console=None, model=None):
         return sequence.pop(0) if sequence else sequence[-1]
 
     monkeypatch.setattr(agent, "_run_completion", _fake)
@@ -291,7 +291,7 @@ def test_run_completion_streams_and_accumulates(monkeypatch):
     monkeypatch.setattr(agent, "client", client)
 
     message, reasoning = agent._run_completion(
-        messages=[], reasoning_effort=None, console=Console()
+        messages=[], reasoning_effort=None, console=Console(), model="test-model"
     )
 
     assert reasoning == "let me think"
@@ -321,7 +321,7 @@ def test_run_completion_finishes_without_tool_calls(monkeypatch):
     monkeypatch.setattr(agent, "client", client)
 
     message, reasoning = agent._run_completion(
-        messages=[], reasoning_effort=None, console=Console()
+        messages=[], reasoning_effort=None, console=Console(), model="test-model"
     )
     assert message["tool_calls"] == []
     assert message["content"] == "All done."

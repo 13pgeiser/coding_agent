@@ -120,3 +120,60 @@ def test_supports_reasoning_reads_named_model(monkeypatch):
     configured = _model("the-configured-one", supports_reasoning=True)
     _client([*others, configured], monkeypatch)
     assert proxy.supports_reasoning() is True
+
+
+# --------------------------------------------------------------------------- #
+# Auto-discovery (``MODEL`` unset / ``None``)
+# --------------------------------------------------------------------------- #
+class TestAutoDiscovery:
+    def test_resolve_model_first_when_configured_none(self, monkeypatch):
+        # ``config.py:MODEL`` is unset -> auto-discovery -> first exposed model.
+        monkeypatch.setattr(proxy, "MODEL", None)
+        first = _model("/models/first.gguf", meta={"n_ctx": 1024})
+        second = _model("/models/second.gguf", meta={"n_ctx": 2048})
+        _client([first, second], monkeypatch)
+        assert proxy.resolve_model() == "/models/first.gguf"
+
+    def test_resolve_model_named(self, monkeypatch):
+        # The configured model is one of several exposed; its id is returned.
+        monkeypatch.setattr(proxy, "MODEL", "the-configured-one")
+        others = [_model("first", meta={"n_ctx": 111})]
+        configured = _model("the-configured-one", meta={"n_ctx": 222})
+        _client([*others, configured], monkeypatch)
+        assert proxy.resolve_model() == "the-configured-one"
+
+    def test_resolve_model_falls_back_to_first_when_configured_absent(
+        self, monkeypatch
+    ):
+        # The configured name matches none of the exposed models, so the first
+        # exposed model is used (the running-proxy nickname case).
+        monkeypatch.setattr(proxy, "MODEL", "ornith-1.5:35b-a3b")
+        exposed = [
+            _model("/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf", meta={"n_ctx": 262144})
+        ]
+        _client(exposed, monkeypatch)
+        assert proxy.resolve_model() == "/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf"
+
+    def test_resolve_max_context_none_uses_first_model(self, monkeypatch):
+        # ``resolve_max_context`` with ``model=None`` reads the first exposed
+        # model -- the auto-discovery path the loop now takes.
+        monkeypatch.setattr(proxy, "MODEL", None)
+        first = _model("/models/first.gguf", meta={"n_ctx": 1024})
+        second = _model("/models/second.gguf", meta={"n_ctx": 2048})
+        _client([first, second], monkeypatch)
+        assert proxy.resolve_max_context(None) == 1024
+
+    def test_supports_reasoning_none_uses_first_model(self, monkeypatch):
+        # ``supports_reasoning`` with ``model=None`` reads the first exposed
+        # model -- the auto-discovery path the loop now takes.
+        monkeypatch.setattr(proxy, "MODEL", None)
+        first = _model("/models/first.gguf", meta={"supports_reasoning": True})
+        second = _model("/models/second.gguf", meta={"n_ctx": 2048})
+        _client([first, second], monkeypatch)
+        assert proxy.supports_reasoning(None) is True
+
+    def test_resolve_model_no_models_raises(self, monkeypatch):
+        monkeypatch.setattr(proxy, "MODEL", None)
+        _client([], monkeypatch)
+        with pytest.raises(RuntimeError, match="no models"):
+            proxy.resolve_model()

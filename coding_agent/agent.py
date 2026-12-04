@@ -30,7 +30,6 @@ from .compaction import CompactionResult, compact_conversation
 from .config import (
     COMPACT_MARGIN,
     MAX_STEPS,
-    MODEL,
     REASONING_EFFORT,
     TOOL_OUTPUT_MAX_LINES,
     client,
@@ -76,14 +75,21 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
         {"role": "user", "content": task},
     ]
 
+    # Discover which model to ask for once, up front. When ``config.py:MODEL``
+    # is unset (the default) the proxy's first exposed model is used -- see
+    # ``coding_agent.proxy.resolve_model`` -- so the loop works against whatever
+    # proxy is running at ``base_url`` without a hardcoded name.
+    model = proxy.resolve_model()
+    console.print(f"[dim]Proxy[/dim] model: [b]{model}[/b]")
+
     # Discover the proxy's context window (in tokens) once, up front, so the
     # loop knows the model's budget without hard-coding it in config.py:MODEL.
-    max_context = proxy.resolve_max_context()
+    max_context = proxy.resolve_max_context(model)
     console.print(f"[dim]Proxy[/dim] context window: [b]{max_context} tokens[/b]")
 
     # Only send ``reasoning_effort`` when the model reports that it supports
     # reasoning; sending it to a non-reasoning model is unsupported.
-    reasoning_effort = REASONING_EFFORT if proxy.supports_reasoning() else None
+    reasoning_effort = REASONING_EFFORT if proxy.supports_reasoning(model) else None
     if reasoning_effort:
         console.print(f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]")
 
@@ -92,7 +98,7 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
         # within the proxy's context budget. Once the budget is spent, compact
         # (compressing the older turns) so the model can keep the task going
         # without overflowing the context window.
-        _maybe_compact(console, messages, max_context)
+        _maybe_compact(console, messages, max_context, model=model)
 
         # Compaction can only drop the *older* turns -- the most recent turn is
         # protected -- so if a single recent turn (e.g. a very large tool
@@ -109,7 +115,7 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
             )
             return
 
-        message, _ = _run_completion(console, messages, reasoning_effort)
+        message, _ = _run_completion(console, messages, reasoning_effort, model)
 
         # The model's reasoning was already shown live as it was streamed in
         # (see ``_run_completion``); here we only append its turn (content +
@@ -176,6 +182,7 @@ def _maybe_compact(
     console: Console,
     messages: list[ChatCompletionMessageParam],
     max_context: int,
+    model: str,
     *,
     budget: int | None = None,
     supported: bool | None = None,
@@ -207,7 +214,7 @@ def _maybe_compact(
     # Probe the proxy's reasoning support (once per compaction) to score the
     # compaction strategy; summarization is only viable when it is supported.
     if supported is None:
-        supported = proxy.supports_reasoning()
+        supported = proxy.supports_reasoning(model)
 
     try:
         result = compact_conversation(
@@ -233,6 +240,7 @@ def _run_completion(
     console: Console,
     messages: list[ChatCompletionMessageParam],
     reasoning_effort: str | None,
+    model: str,
 ) -> tuple[AssistantMessage, str]:
     """Run one streamed completion and return ``(message, reasoning)``.
 
@@ -251,7 +259,7 @@ def _run_completion(
         "stream": True,
         "tools": TOOLS,
         "messages": messages,
-        "model": MODEL,
+        "model": model,
     }
     if reasoning_effort:
         create_kwargs["reasoning_effort"] = reasoning_effort

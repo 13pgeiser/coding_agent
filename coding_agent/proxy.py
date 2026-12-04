@@ -9,14 +9,19 @@ window (in tokens) in a proxy-agnostic way:
 * falls back to llama.cpp's ``meta.n_ctx`` (the running proxy reports that,
   e.g. ``n_ctx=262144``).
 
-The value is read off the configured model (:data:`coding_agent.config.MODEL`)
-when the proxy exposes it, otherwise off the first exposed model -- so the
-context window can be discovered without having to set ``config.py:MODEL``.
+The value is read off the configured model (:data:`coding_agent.config.MODEL`,
+or ``model`` when given) when the proxy exposes it, otherwise off the first
+exposed model -- so the context window can be discovered without having to set
+``config.py:MODEL`` exactly.
+
+The model name itself can be discovered too: :func:`resolve_model` returns the
+configured model when the proxy exposes it, or the first exposed model when
+``config.py:MODEL`` is ``None`` (auto-discovery).
 """
 
 from .config import MODEL, client
 
-__all__ = ["resolve_max_context", "supports_reasoning"]
+__all__ = ["resolve_max_context", "resolve_model", "supports_reasoning"]
 
 
 def _list_models() -> list:
@@ -24,17 +29,20 @@ def _list_models() -> list:
     return list(client.models.list().data)
 
 
-def _select_model(models: list, target: str):
-    """Pick the model matching ``target`` (the configured model), if present.
+def _select_model(models: list, target: str | None):
+    """Pick the model to configure against from ``models`` and ``target``.
 
-    The configured model is matched first (exactly, then case/space
-    insensitively, then as a substring in either direction); if none of those
-    match -- for example the configured name is a nickname that differs from the
-    proxy's -- the first exposed model is used. That is what lets the context
-    window be discovered without having to set ``config.py:MODEL`` exactly.
+    Matching follows the same rules as the context-window / reasoning discovery
+    (via ``resolve_max_context`` / ``supports_reasoning``) -- exact, then
+    case/whitespace-insensitive, then substring -- except that when ``target``
+    is ``None`` (``config.py:MODEL`` is unset, i.e. auto-discovery) the *first*
+    exposed model is used regardless.
     """
     if not models:
         raise RuntimeError("the proxy exposed no models; cannot resolve context window")
+
+    if target is None:
+        return models[0]
 
     for model in models:
         if model.id == target:
@@ -88,6 +96,21 @@ def resolve_max_context(model: str | None = None) -> int:
     """
     target = model if model is not None else MODEL
     return _context_window_for(_select_model(_list_models(), target))
+
+
+def resolve_model(model: str | None = None) -> str:
+    """Return the model name the loop should request from the proxy.
+
+    Reads the configured model (:data:`coding_agent.config.MODEL`, or ``model``
+    when given) from the proxy's model list, honouring the same matching rules
+    as :func:`_select_model` -- so the reported id matches how the proxy
+    actually exposed it. When the target is ``None`` (``config.py:MODEL`` is
+    unset, i.e. auto-discovery) the first exposed model is used, and when it is
+    unset but unmatched the first exposed model is used as a last resort.
+
+    Raises ``RuntimeError`` when the proxy exposes no models.
+    """
+    return _select_model(_list_models(), model if model is not None else MODEL).id
 
 
 def _reasoning_supported(model) -> bool:

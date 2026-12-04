@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 
 from openai.types.chat import ChatCompletionMessageParam
 
-from . import config
+from . import config, proxy
 from .config import COMPACT_MARGIN
 from .tokenizer import count_tokens, tokens_in_messages
 
@@ -166,7 +166,7 @@ def _summarize_with_model(
     strategy as unavailable.
     """
     response = config.client.chat.completions.create(
-        model=config.MODEL,
+        model=proxy.resolve_model(),
         messages=[{"role": "system", "content": summary_prompt}, *old_messages],
     )
     content = response.choices[0].message.content
