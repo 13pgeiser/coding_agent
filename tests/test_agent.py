@@ -105,6 +105,43 @@ def test_stops_after_max_steps(monkeypatch):
     assert exec_mock.call_count == 5
 
 
+def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
+    """A tool result too large to compact stops the loop rather than sending a
+    request that overflows the proxy's context window.
+
+    Compaction can only drop the *older* turns; when a single recent turn (here
+    a tool result larger than the compaction budget) alone exceeds the budget,
+    trimming cannot make the conversation fit. The loop must stop on the next
+    step instead of requesting a completion the proxy would reject.
+    """
+    from coding_agent.config import COMPACT_MARGIN
+
+    # A single tool result large enough, on its own, to exceed the compaction
+    # budget (~229k tokens); trimming cannot drop the recent turn, so the loop
+    # must stop rather than request a completion the proxy would reject.
+    huge_result = "word " * (COMPACT_MARGIN * 10)  # ~320k tokens, over budget
+
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    calls = {"n": 0}
+
+    def _fake(messages, reasoning_effort, console=None):
+        # Only the first completion (which requests the tool call) is allowed;
+        # any further one would be the doomed request the fix must avoid.
+        if calls["n"] > 0:
+            raise AssertionError("doomed request after over-budget state")
+        calls["n"] += 1
+        return message, ""
+
+    with (
+        patch.object(agent, "_run_completion", _fake),
+        patch.object(agent, "execute_tool", MagicMock(return_value=huge_result)),
+    ):
+        run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "cannot be compacted" in out
+
+
 def test_defaults_to_configured_max_steps(monkeypatch):
     """``run_agent`` caps at ``config.py:MAX_STEPS`` when none is given."""
     exec_mock = MagicMock(return_value="ok")

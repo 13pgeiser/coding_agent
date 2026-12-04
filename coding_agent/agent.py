@@ -94,6 +94,21 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
         # without overflowing the context window.
         _maybe_compact(console, messages, max_context)
 
+        # Compaction can only drop the *older* turns -- the most recent turn is
+        # protected -- so if a single recent turn (e.g. a very large tool
+        # result) already exceeds the compaction budget, trimming keeps it and
+        # the payload still overflows. The conversation therefore cannot be
+        # compacted to fit, so stop here rather than sending a request the
+        # proxy would reject for exceeding its context window.
+        if tokens_in_messages(messages) > max_context - COMPACT_MARGIN:
+            console.print(
+                "[yellow]Stopped[/yellow]: The most recent turn is larger than "
+                "the compaction budget; the conversation cannot be compacted to "
+                "fit within the proxy's context window.",
+                justify="center",
+            )
+            return
+
         message, _ = _run_completion(console, messages, reasoning_effort)
 
         # The model's reasoning was already shown live as it was streamed in
