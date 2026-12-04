@@ -10,9 +10,11 @@ from . import run_agent
 
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
-DEFAULT_PROMPT = """Please verify that both ruff and ty are applied to
-all files in the repository. I would expect to have a single
-pyproject.toml file. Fix warnings if needed. Commit when you're done.
+DEFAULT_PROMPT = """Add these tools:
+append_file, multi_edit, grep, delete_file, apply_patch.
+
+And update the SYSTEM_PROMPT to tell the model the whole list
+of supported tools. Commit when you're done.
 """
 
 
