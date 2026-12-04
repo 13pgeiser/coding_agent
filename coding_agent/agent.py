@@ -13,14 +13,23 @@ tool *call/result* as a step, and the final *answer* to the user:
   result is wrapped in a ``rich`` panel with a coloured title, so the command
   output is obvious at a glance.
 * The final **answer** is shown in its own panel.
+* **Context** usage is reported after every step (``Step N · Context: used /
+  max tokens (pct)``): when the proxy reports ``usage`` in the stream (asked
+  for via ``stream_options: {"include_usage": true}``) the loop shows the
+  proxy's own count; otherwise it falls back to counting locally with
+  tiktoken (see :mod:`coding_agent.tokenizer`).
 
-A tool's full output is always fed back to the model; only what is printed to
-the console is capped (see ``config.py:TOOL_OUTPUT_MAX_LINES``).
+A tool's full output is fed back to the model unless it exceeds
+``config.py:OUTPUT_MARGIN`` tokens, in which case the model gets a clear error
+message instead (see ``coding_agent.tools.impl._bound_output``); only what is
+printed to the console is line-capped (see ``config.py:TOOL_OUTPUT_MAX_LINES``).
 """
 
 import json
 from typing import cast
 
+from openai import APIError
+from openai.types import CompletionUsage
 from openai.types.chat import ChatCompletionMessageParam
 from rich.console import Console
 from rich.panel import Panel
@@ -37,6 +46,12 @@ from .config import (
 )
 from .tokenizer import tokens_in_messages
 from .tools import TOOLS, execute_tool
+
+# Whether to ask the proxy to report token usage in the final stream chunk
+# (``stream_options: {"include_usage": true}``). Disabled permanently after the
+# first request the proxy rejects for the unsupported parameter, so the loop
+# then falls back to counting locally instead of failing every step.
+_STREAM_USAGE_ENABLED = True
 
 SYSTEM_PROMPT = (
     "You are an autonomous coding agent. Use the provided tools to write, "
@@ -100,6 +115,10 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
     empty_turns = 0
 
     for step in range(max_steps):
+        # Token size of the conversation at the start of this step; the per-step
+        # context display adds on what the step appends (see ``_context_used``).
+        sent_tokens = tokens_in_messages(messages)
+
         # Before requesting the next step, make sure the conversation still fits
         # within the proxy's context budget. Once the budget is spent, compact
         # (compressing the older turns) so the model can keep the task going
@@ -112,16 +131,19 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
         # the payload still overflows. The conversation therefore cannot be
         # compacted to fit, so stop here rather than sending a request the
         # proxy would reject for exceeding its context window.
-        if tokens_in_messages(messages) > max_context - COMPACT_MARGIN:
+        if sent_tokens > max_context - COMPACT_MARGIN:
             console.print(
-                "[yellow]Stopped[/yellow]: The most recent turn is larger than "
-                "the compaction budget; the conversation cannot be compacted to "
-                "fit within the proxy's context window.",
+                f"[yellow]Stopped[/yellow]: The most recent turn is larger than "
+                f"the compaction budget ({sent_tokens:,} / "
+                f"{max_context - COMPACT_MARGIN:,} tokens); the conversation "
+                "cannot be compacted to fit within the proxy's context window.",
                 justify="center",
             )
             return
 
-        message, reasoning = _run_completion(console, messages, reasoning_effort, model)
+        message, reasoning, usage = _run_completion(
+            console, messages, reasoning_effort, model
+        )
 
         # The model's reasoning was already shown live as it was streamed in
         # (see ``_run_completion``); here we only append its turn (content +
@@ -132,6 +154,12 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
 
         # If the model didn't call a tool, it's finished and replying to the user
         if not tool_calls:
+            _print_context(
+                console,
+                step + 1,
+                _context_used(sent_tokens, usage, messages),
+                max_context,
+            )
             if (message.get("content") or "").strip():
                 # A normal turn has content; that is the answer.
                 console.print()
@@ -204,7 +232,40 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                 }
             )
 
+        # Report how full the context window is after this step: used vs max
+        # tokens, so the operator always sees how close the loop is to the
+        # proxy's limit (and to compaction).
+        _print_context(
+            console, step + 1, _context_used(sent_tokens, usage, messages), max_context
+        )
+
     console.print("[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center")
+
+
+def _context_used(
+    sent_tokens: int, usage: CompletionUsage | None, messages: list
+) -> int:
+    """Return the conversation's token size now, as precisely as available.
+
+    Prefers the proxy's own count of the payload it just processed
+    (``usage.prompt_tokens``, reported via ``stream_options: {"include_usage": true}``)
+    and adds the tokens this step appended to the conversation (counted locally
+    with tiktoken); when the proxy reports no usage it falls back to a purely
+    local count of the whole conversation. Either way the result is the size of
+    the payload the next request will send.
+    """
+    added = tokens_in_messages(messages) - sent_tokens
+    if usage is not None and getattr(usage, "prompt_tokens", None) is not None:
+        return int(usage.prompt_tokens) + added
+    return sent_tokens + added
+
+
+def _print_context(console: Console, step_no: int, used: int, max_context: int) -> None:
+    """Print the per-step context usage line: used / max tokens (pct)."""
+    console.print(
+        f"[dim]Step {step_no}[/dim] Context: [b]{used:,} / {max_context:,} tokens "
+        f"({100.0 * used / max_context:.1f}%)"
+    )
 
 
 def _maybe_compact(
@@ -270,8 +331,8 @@ def _run_completion(
     messages: list[ChatCompletionMessageParam],
     reasoning_effort: str | None,
     model: str,
-) -> tuple[AssistantMessage, str]:
-    """Run one streamed completion and return ``(message, reasoning)``.
+) -> tuple[AssistantMessage, str, CompletionUsage | None]:
+    """Run one streamed completion and return ``(message, reasoning, usage)``.
 
     Streams the response so the model's reasoning can be shown live. Reasoning
     fragments are printed live as they arrive (inline, dimmed, so they read as
@@ -283,7 +344,16 @@ def _run_completion(
     append to ``messages``. The returned ``reasoning`` is the concatenation of
     all fragments; callers that want to show it may reuse it, but the live
     display is the primary path so it is never printed twice.
+
+    ``usage`` is the proxy-reported :class:`CompletionUsage` from the final
+    stream chunk (requested via ``stream_options: {"include_usage": true}``),
+    or ``None`` when the proxy reports none -- callers then count tokens
+    locally. If the proxy rejects the ``stream_options`` parameter outright,
+    the request is retried once without it, and :data:`_STREAM_USAGE_ENABLED`
+    is disabled for every later step so usage falls back to local counting.
     """
+    global _STREAM_USAGE_ENABLED
+
     create_kwargs: dict = {
         "stream": True,
         "tools": TOOLS,
@@ -292,14 +362,40 @@ def _run_completion(
     }
     if reasoning_effort:
         create_kwargs["reasoning_effort"] = reasoning_effort
+    if _STREAM_USAGE_ENABLED:
+        # Ask the proxy to report token usage in the final stream chunk, so
+        # the per-step context display can show the proxy's own count rather
+        # than only our local tiktoken estimate.
+        create_kwargs["stream_options"] = {"include_usage": True}
+
+    try:
+        stream = client.chat.completions.create(**create_kwargs)
+    except APIError as e:
+        # Some proxies reject the stream_options parameter; drop it -- for good,
+        # since they will keep rejecting it -- and fall back to local counting.
+        if _STREAM_USAGE_ENABLED and "stream_options" in str(e).lower():
+            _STREAM_USAGE_ENABLED = False
+            console.print(
+                "[dim]Proxy[/dim] does not support stream_options; falling back "
+                "to local token counting",
+                style="dim",
+            )
+            create_kwargs.pop("stream_options", None)
+            stream = client.chat.completions.create(**create_kwargs)
+        else:
+            raise
 
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_calls: dict[int, dict] = {}
     finish_reason: str | None = None
+    usage: CompletionUsage | None = None
 
-    stream = client.chat.completions.create(**create_kwargs)
     for chunk in stream:
+        # The final stream chunk carries the proxy-reported token usage
+        # (requested via stream_options) and no choices.
+        if getattr(chunk, "usage", None) is not None:
+            usage = chunk.usage
         for choice in chunk.choices or []:
             delta = choice.delta
             finish_reason = choice.finish_reason or finish_reason
@@ -358,7 +454,7 @@ def _run_completion(
         "content": "".join(content_parts) or None,
         "tool_calls": tool_call_list,
     }
-    return message, "".join(reasoning_parts)
+    return message, "".join(reasoning_parts), usage
 
 
 def _truncate_lines(text: str, max_lines: int) -> str:

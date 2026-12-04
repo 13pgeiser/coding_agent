@@ -69,4 +69,20 @@ MAX_EMPTY_TURNS = 1
 # trade-off without touching the loop.
 COMPACT_MARGIN = 32768
 
+# Token budget for a *single tool's output*: no tool result is ever fed back
+# to the model with more than this many tokens. It is deliberately much
+# smaller than COMPACT_MARGIN, which guarantees an invariant the loop relies
+# on: any single result -- no matter which of the eleven tools produced it and
+# no matter how full the conversation already is -- always fits in the proxy's
+# context window, and is always something compaction could still protect.
+# Compaction can only drop the *older* turns (the most recent turn is always
+# kept), so a single result larger than the compaction budget would make the
+# whole conversation uncompactable and stop the loop. Rather than letting a
+# runaway output (an unbounded grep, a whole large file via read_file, a
+# chatty run_shell) wedge the agent, an over-budget result is discarded and
+# the model gets a clear error message saying how big it was and how to retry
+# with a smaller, more targeted call. Set to 8192 so even the largest single
+# result stays a small fraction of a typical context window.
+OUTPUT_MARGIN = 8192
+
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)

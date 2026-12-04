@@ -106,7 +106,7 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
   - `grep` (search file contents for a regex, returning `path:line:content` per match)
   - `delete_file` (delete a file)
   - `apply_patch` (apply a unified-diff patch to a file)
-- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is always fed back to the model; only the portion printed to the console is capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
+- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is fed back to the model unless it exceeds `config.py:OUTPUT_MARGIN` tokens, in which case the model gets a clear error instead (see *Robustness*); only the portion printed to the console is line-capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
 
 ## Console output
 
@@ -124,6 +124,10 @@ model's *reasoning* never blur together:
   wrapped in a coloured **panel** with a title (`Step N · tool output`), and the
   output text is shown inside the panel body. This is the primary visual
   separation between command output and reasoning.
+- **Per-step context usage** (`Step N Context: used / max tokens (pct%)`) is
+  printed after every step so you always see how close the loop is to the
+  proxy's context window; it prefers the proxy's own usage number (see
+  *Context window / compaction*).
 - **The final answer** (the model's closing, tool-call-free turn) is shown in
   its own titled panel.
 - **Proxy discovery** (context window / reasoning support) is printed as
@@ -157,6 +161,23 @@ cleaned up deliberately:
 These are the same guarantees the agent loop needs so that each step starts from
 a clean process state and a slow or hanging command can never wedge the loop.
 
+**Tool output is bounded to `config.py:OUTPUT_MARGIN` (default `8192` tokens).**
+Any of the eleven tools can produce an output larger than the compaction
+budget (an unbounded `grep`, a whole large file via `read_file`, a chatty
+`run_shell`), and compaction can only drop the *older* turns (the most recent
+turn is always kept) -- so a single result that large on its own would make the
+whole conversation uncompactable and stop the loop. To keep every result
+compactable by construction, `execute_tool` (the single choke point every tool
+result passes through) counts every output and replaces anything over
+`OUTPUT_MARGIN` with a clear, actionable error in the usual
+`Error executing {name}: ...` format: it names the tool, the token size, that
+the output was discarded to protect the context window, and how to retry with
+a smaller, more targeted call (a line range instead of the whole file,
+`head`/`tail`/`grep`, a narrower glob, or redirecting to a file and reading it
+in parts). `OUTPUT_MARGIN` is deliberately much smaller than `COMPACT_MARGIN`
+so any single result always fits even when the conversation is already nearly
+full. Tool *errors* (never large) pass through unbounded.
+
 ## Context window / compaction
 
 The loop talks to a proxy whose **context window** (in tokens) is discovered
@@ -177,6 +198,21 @@ spent it compacts (compressing older turns) before requesting the next step.
 - **Compaction margin** is configurable in `config.py:COMPACT_MARGIN` (default
   `32768`). While under it the loop runs without interruption; once spent it
   compacts before the next step.
+- **Tool-output margin** is a separate, much smaller budget, `config.py:OUTPUT_MARGIN`
+  (default `8192`): every tool result is bounded to it before it is fed back to
+  the model, so any single result always fits in the context window and is
+  always something compaction could still protect (see *Robustness*). This is
+  why the loop never re-uses `COMPACT_MARGIN` for that check.
+- **Per-step context display.** After every step the loop prints
+  `Step N Context: used / max tokens (pct%)`. The number is the proxy's own
+  where possible: `_run_completion` requests `stream_options: {"include_usage": true}`
+  so the proxy reports a `CompletionUsage` in the final stream chunk, and the
+  loop shows `usage.prompt_tokens` plus the tokens that step appended (counted
+  locally). When the proxy reports no usage -- or rejects the `stream_options`
+  parameter outright (the request is retried once without it, a dim status line
+  is printed, and `stream_options` is disabled for every later step) -- the
+  loop falls back to counting the whole conversation locally with tiktoken.
+  Either way the displayed size is the payload the next request will send.
 - Compaction is scored, not hard-coded. `coding_agent/compaction.py` offers two
   strategies and picks the one most likely to let the task continue correctly:
 
@@ -226,7 +262,7 @@ entry point that runs the agent on the hardcoded task.
 ```
 coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
-├── config.py        # OpenAI client, base URL, model (auto-discoverable), compaction margin (proxy settings)
+├── config.py        # OpenAI client, base URL, model (auto-discoverable), compaction + tool-output margins (proxy settings)
 ├── proxy.py         # discover the proxy's context window / reasoning support / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
 ├── compaction.py    # conversation compaction + strategy scoring (compact_conversation)

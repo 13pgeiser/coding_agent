@@ -1,8 +1,10 @@
 """Local implementations of the agent's tools.
 
 Each tool is implemented as its own function; :func:`execute_tool` dispatches to
-them by name and normalizes any error into the ``"Error executing {name}: ..."``
-format the agent loop expects.
+them by name, normalizes any error into the ``"Error executing {name}: ..."``
+format the agent loop expects, and bounds every result to
+``config.py:OUTPUT_MARGIN`` tokens so a single tool output can never overflow
+the proxy's context window (see :func:`_bound_output`).
 """
 
 import glob as glob_module
@@ -14,7 +16,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
-from ..config import SHELL_TIMEOUT
+from ..config import OUTPUT_MARGIN, SHELL_TIMEOUT
+from ..tokenizer import count_tokens
 
 # Matches a unified-diff hunk header, e.g. ``@@ -1,3 +1,4 @@``.
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -358,14 +361,42 @@ TOOL_FUNCTIONS: dict[str, Callable[[dict[str, Any]], str]] = {
 
 
 def execute_tool(name: str, args: dict[str, Any]) -> str:
-    """Run a named tool with the given arguments and return its result string."""
+    """Run a named tool with the given arguments and return its result string.
+
+    Every result is bounded by :func:`_bound_output` before it is returned, so
+    no tool can hand back an output larger than ``config.py:OUTPUT_MARGIN``
+    tokens.
+    """
     try:
         handler = TOOL_FUNCTIONS.get(name)
         if handler is None:
             return f"Unknown tool: {name}"
-        return handler(args)
+        result = handler(args)
     except Exception as e:  # noqa: BLE001 - surfaced to the model as tool output
         return f"Error executing {name}: {e!s}"
+    return _bound_output(name, result)
+
+
+def _bound_output(name: str, result: str) -> str:
+    """Return ``result`` unchanged, unless it exceeds ``OUTPUT_MARGIN`` tokens.
+
+    An over-budget result is replaced by a clear error (in the same
+    ``"Error executing {name}: ..."`` format every tool uses) that tells the
+    model how big the output was, why it was discarded, and how to retry with
+    a smaller, more targeted call -- so the model always knows exactly what
+    happened and can recover instead of getting nothing back.
+    """
+    tokens = count_tokens(result)
+    if tokens <= OUTPUT_MARGIN:
+        return result
+    return (
+        f"Error executing {name}: output was {tokens} tokens, exceeding the "
+        f"{OUTPUT_MARGIN}-token OUTPUT_MARGIN budget, so it was discarded to "
+        "keep the conversation within the proxy's context window. Retry with "
+        "a smaller, more targeted call: read a line range instead of the whole "
+        "file, pipe through head/tail/grep, narrow the glob pattern, or "
+        "redirect the output to a file and read it in parts."
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -130,7 +130,7 @@ def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
         if calls["n"] > 0:
             raise AssertionError("doomed request after over-budget state")
         calls["n"] += 1
-        return message, ""
+        return message, "", None
 
     with (
         patch.object(agent, "_run_completion", _fake),
@@ -249,6 +249,150 @@ def test_empty_turn_recovery_on_retry(capsys, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# Per-step context display
+# --------------------------------------------------------------------------- #
+def test_context_line_uses_proxy_usage(capsys, monkeypatch):
+    """The per-step context line shows the proxy-reported usage (prompt tokens)."""
+    exec_mock = MagicMock(return_value="ok")
+    usage = SimpleNamespace(prompt_tokens=1234, completion_tokens=1, total_tokens=1235)
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    _install_completion(
+        monkeypatch, [(message, "", usage), (_message(tool_calls=[]), "", usage)]
+    )
+    # Make the local count deterministic: added-this-step = current - sent = 0,
+    # so the displayed size is exactly usage.prompt_tokens.
+    monkeypatch.setattr(
+        agent, "tokens_in_messages", lambda messages, encoding_name=None: 0
+    )
+    with patch.object(agent, "execute_tool", exec_mock):
+        run_agent("task")
+    out = capsys.readouterr().out
+    assert "1,234 / 262,144 tokens (0.5%)" in out
+
+
+def test_context_line_falls_back_to_local_counting(capsys, monkeypatch):
+    """With no proxy-reported usage, the per-step line uses the local count."""
+    exec_mock = MagicMock(return_value="ok")
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    _install_completion(monkeypatch, [(message, ""), (_message(tool_calls=[]), "")])
+    monkeypatch.setattr(
+        agent, "tokens_in_messages", lambda messages, encoding_name=None: 500
+    )
+    with patch.object(agent, "execute_tool", exec_mock):
+        run_agent("task")
+    out = capsys.readouterr().out
+    assert "500 / 262,144 tokens (0.2%)" in out
+
+
+def test_context_line_printed_on_final_answer_step(capsys, monkeypatch):
+    """The final (tool-call-free) answer step also reports the context size."""
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "", None)])
+    monkeypatch.setattr(
+        agent, "tokens_in_messages", lambda messages, encoding_name=None: 777
+    )
+    run_agent("task")
+    out = capsys.readouterr().out
+    assert "777 / 262,144 tokens" in out
+
+
+def test_run_completion_requests_stream_usage(monkeypatch):
+    """``_run_completion`` asks the proxy to report usage via stream_options."""
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    chunks = [_chunk(SimpleNamespace(content="All done."), finish_reason="stop")]
+    captured: dict = {}
+
+    def create(**kw):
+        captured.update(kw)
+        return iter(chunks)
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr(agent, "client", client)
+    monkeypatch.setattr(agent, "_STREAM_USAGE_ENABLED", True)
+    agent._run_completion(
+        messages=[], reasoning_effort=None, console=Console(), model="m"
+    )
+    assert captured["stream_options"] == {"include_usage": True}
+
+
+def test_run_completion_omits_stream_options_when_disabled(monkeypatch):
+    """Once disabled, later requests never send stream_options again."""
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    chunks = [_chunk(SimpleNamespace(content="All done."), finish_reason="stop")]
+    captured: dict = {}
+
+    def create(**kw):
+        captured.update(kw)
+        return iter(chunks)
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr(agent, "client", client)
+    monkeypatch.setattr(agent, "_STREAM_USAGE_ENABLED", False)
+    agent._run_completion(
+        messages=[], reasoning_effort=None, console=Console(), model="m"
+    )
+    assert "stream_options" not in captured
+
+
+def test_run_completion_falls_back_when_proxy_rejects_stream_options(
+    monkeypatch, capsys
+):
+    """A proxy that rejects stream_options gets one retry without it.
+
+    The request is retried once without the parameter, the fallback is noted
+    on the console, and the flag is disabled so later steps count locally.
+    """
+    import httpx2
+    from openai import APIError
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    chunks = [_chunk(SimpleNamespace(content="ok"), finish_reason="stop")]
+    calls = []
+
+    def create(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            assert "stream_options" in kw
+            raise APIError(
+                message="Unknown parameter: stream_options",
+                request=httpx2.Request("POST", "http://localhost:9931/v1"),
+                body=None,
+            )
+        assert "stream_options" not in kw
+        return iter(chunks)
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr(agent, "client", client)
+    monkeypatch.setattr(agent, "_STREAM_USAGE_ENABLED", True)
+    _message, _reasoning, usage = agent._run_completion(
+        messages=[], reasoning_effort=None, console=Console(), model="m"
+    )
+    assert len(calls) == 2
+    assert usage is None
+    assert agent._STREAM_USAGE_ENABLED is False
+    assert "falling back" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
 def _message(tool_calls=None, content="All done."):
@@ -266,13 +410,15 @@ def _tool_call(call_id, name, arguments="{}"):
 
 
 def _install_completion(monkeypatch, completions):
-    """Patch ``agent._run_completion`` with the given ``(message, reasoning)`` list.
+    """Patch ``agent._run_completion`` with the given completion list.
 
-    The fake pops one completion per call and, once exhausted, keeps returning
-    the last one -- so a terminating (tool-call-free) completion ends the loop.
-    ``run_agent`` is driven by the caller.
+    Each entry is ``(message, reasoning)`` or ``(message, reasoning, usage)``;
+    two-tuples gain ``usage=None`` (i.e. "the proxy reported no usage", so the
+    loop counts tokens locally). The fake pops one completion per call and, once
+    exhausted, keeps returning the last one -- so a terminating (tool-call-free)
+    completion ends the loop. ``run_agent`` is driven by the caller.
     """
-    sequence = list(completions)
+    sequence = [c if len(c) == 3 else (*c, None) for c in completions]
 
     def _fake(messages, reasoning_effort, console=None, model=None):
         return sequence.pop(0) if sequence else sequence[-1]
@@ -324,11 +470,13 @@ def test_run_completion_streams_and_accumulates(monkeypatch):
         )
     )
     monkeypatch.setattr(agent, "client", client)
+    monkeypatch.setattr(agent, "_STREAM_USAGE_ENABLED", True)
 
-    message, reasoning = agent._run_completion(
+    message, reasoning, usage = agent._run_completion(
         messages=[], reasoning_effort=None, console=Console(), model="test-model"
     )
 
+    assert usage is None
     assert reasoning == "let me think"
     assert message["role"] == "assistant"
     assert message["content"] == "running lsd"
@@ -354,10 +502,38 @@ def test_run_completion_finishes_without_tool_calls(monkeypatch):
         )
     )
     monkeypatch.setattr(agent, "client", client)
+    monkeypatch.setattr(agent, "_STREAM_USAGE_ENABLED", True)
 
-    message, reasoning = agent._run_completion(
+    message, reasoning, usage = agent._run_completion(
         messages=[], reasoning_effort=None, console=Console(), model="test-model"
     )
+    assert usage is None
     assert message["tool_calls"] == []
     assert message["content"] == "All done."
     assert reasoning == ""
+
+
+def test_run_completion_captures_stream_usage(monkeypatch):
+    """The usage carried by the final (choice-less) stream chunk is returned."""
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    usage = SimpleNamespace(prompt_tokens=123, completion_tokens=4, total_tokens=127)
+    chunks = [
+        _chunk(SimpleNamespace(content="All done."), finish_reason="stop"),
+        SimpleNamespace(choices=[], usage=usage),
+    ]
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **kw: iter(chunks))
+        )
+    )
+    monkeypatch.setattr(agent, "client", client)
+    monkeypatch.setattr(agent, "_STREAM_USAGE_ENABLED", True)
+    _message, _reasoning, got = agent._run_completion(
+        messages=[], reasoning_effort=None, console=Console(), model="test-model"
+    )
+    assert got is usage

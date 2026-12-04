@@ -79,6 +79,36 @@ class TestExecuteToolDispatch:
         assert "dir: a_dir" in out
 
 
+class TestOutputBudget:
+    """``execute_tool`` bounds every result to ``OUTPUT_MARGIN`` tokens."""
+
+    def test_output_over_budget_is_discarded(self, tmp_path, monkeypatch):
+        """An over-budget result is replaced by a clear, actionable error."""
+        from coding_agent.tools import impl
+
+        (tmp_path / "big.txt").write_text("word " * 2000)  # well over 100 tokens
+        monkeypatch.setattr(impl, "OUTPUT_MARGIN", 100)
+        out = execute_tool("read_file", {"path": str(tmp_path / "big.txt")})
+        assert out.startswith("Error executing read_file:")
+        assert "OUTPUT_MARGIN" in out
+        assert "discarded" in out
+        # The model is told how to retry with a smaller call.
+        assert "targeted" in out
+
+    def test_output_within_budget_passes_unchanged(self, tmp_path):
+        (tmp_path / "small.txt").write_text("tiny")
+        out = execute_tool("read_file", {"path": str(tmp_path / "small.txt")})
+        assert out == "tiny"
+
+    def test_error_result_is_never_discarded(self, tmp_path, monkeypatch):
+        """Tool *errors* (not outputs) pass through even at a zero budget."""
+        from coding_agent.tools import impl
+
+        monkeypatch.setattr(impl, "OUTPUT_MARGIN", 0)
+        out = execute_tool("read_file", {"path": str(tmp_path / "nope.txt")})
+        assert out.startswith("Error executing read_file: [Errno 2]")
+
+
 def test_every_schema_has_required_shape():
     """Every schema is a function-calling ``ChatCompletionFunctionToolParam``."""
     assert TOOLS, "TOOLS must not be empty"

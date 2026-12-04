@@ -10,8 +10,10 @@ Public API::
 from .agent import SYSTEM_PROMPT, run_agent
 from .cli import DEFAULT_PROMPT, main
 from .config import (
+    COMPACT_MARGIN,
     MAX_STEPS,
     MODEL,
+    OUTPUT_MARGIN,
     REASONING_EFFORT,
     SHELL_TIMEOUT,
     TOOL_OUTPUT_MAX_LINES,
@@ -22,9 +24,11 @@ from .tokenizer import count_tokens, tokens_in_messages
 from .tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
 __all__ = [
+    "COMPACT_MARGIN",
     "DEFAULT_PROMPT",
     "MAX_STEPS",
     "MODEL",
+    "OUTPUT_MARGIN",
     "REASONING_EFFORT",
     "SHELL_TIMEOUT",
     "SYSTEM_PROMPT",
