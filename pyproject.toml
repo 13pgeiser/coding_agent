@@ -1,0 +1,21 @@
+[project]
+name = "coding_agent"
+version = "0.1.0"
+description = "A small, hand-rolled OpenAI tool-calling local coding agent."
+readme = "AGENTS.md"
+requires-python = ">=3.9"
+dependencies = [
+    # Pinned to an exact version for reproducible venv bootstrapping in
+    # requirements.txt (see `make run`); here we declare the runtime dep.
+    "openai>=3.0",
+]
+
+[project.scripts]
+coding-agent = "coding_agent.cli:main"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[setuptools]
+packages = ["coding_agent", "coding_agent.tools"]
