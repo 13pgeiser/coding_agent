@@ -11,13 +11,8 @@ from . import run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-Set reasoning to medium for the models supporting it.
-Display reasoning live in the console when the model is thinking.
-Display the output of the tool calls (you can cap the maximum number of
-lines to display, in the config.py, with a starting value of 50.
-Increase the maximum number of steps to 500.
-Update AGENTS.md.
-When you're done, please commit you're changes.
+Model reasoning seems not to be displayed live.
+Please have a look, fix and commit when you're done.
 """
 
 
