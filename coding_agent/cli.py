@@ -11,11 +11,15 @@ from . import logger, run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-Implement session resuming. You can store the session entries in a file
-like session.json (.gitignore). At startup, if the file exists, the
-session is replayed and the process restart where it stopped.
+Allow the user to type directly the prompts (interactively), if
+DEFAULT_PROMPT is None.
 
-Update AGENTS.md and commit your changes when you're done.
+Evaluate if it's possible to enter multi-lines prompts (with
+ctrl-j or shift-enter), possibly by using a dependency to simplify.
+
+If it's too complex, keep it simple and describe what you've done.
+
+Update AGENTS.md and commit you're changes when you're done.
 """
 
 
