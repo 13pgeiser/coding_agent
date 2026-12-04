@@ -10,16 +10,18 @@ from . import run_agent
 
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
-DEFAULT_PROMPT = """Integrate TY code check checker.
-Put in requirements-dev.txt.
-Fix all the warnings.
-Improve the makefile so that it installs all the requirements only
-when the venv does not exists.
-commit when you're done."""
+DEFAULT_PROMPT = """Increase the test coverage.
+If you need a dependency (like pytest) put it in requirements-dev.txt.
+Verify if test_tool.py can be integrated in the whole test suite too.
+Find a good location for the test code (test folder inside coding_agent
+package?).
+Update AGENTS.md and commit when you're done.
+"""
 
 
 def main() -> None:
     prompt = DEFAULT_PROMPT + f"\nThe working directory is {os.getcwd()}\n"
+    prompt += "\nRead AGENTS.md if it exists."
     run_agent(prompt)
 
 

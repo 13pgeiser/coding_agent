@@ -16,6 +16,6 @@ BASE_URL = "http://localhost:9931/v1"
 API_KEY = "ignored-locally"
 
 # The model name must match what the local proxy exposes at ``base_url``.
-MODEL = "local"
+MODEL = "ornith-1.5:35b-a3b"
 
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
