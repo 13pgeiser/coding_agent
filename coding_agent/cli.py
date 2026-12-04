@@ -11,10 +11,10 @@ from . import logger, run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-Implement complete logging of everything going on in log.txt (to
-be gitignored). In the log, there is no need to cap.
-If possible, exceptions and crashes should be appended too to help
-future improvements and debugging sessions.
+Implement session resuming. You can store the session entries in a file
+like session.json (.gitignore). At startup, if the file exists, the
+session is replayed and the process restart where it stopped.
+
 Update AGENTS.md and commit your changes when you're done.
 """
 
