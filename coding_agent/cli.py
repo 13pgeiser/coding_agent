@@ -10,11 +10,14 @@ from . import run_agent
 
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
-DEFAULT_PROMPT = """Add these tools:
-append_file, multi_edit, grep, delete_file, apply_patch.
-
-And update the SYSTEM_PROMPT to tell the model the whole list
-of supported tools. Commit when you're done.
+DEFAULT_PROMPT = """
+Discover context window size from the proxy.
+resolve_max_context prefers the OpenAI-standard context_window field,
+then falls back to llama.cpp's meta.n_ctx
+(the running proxy reports that, e.g. n_ctx=262144),
+read off the configured model or the first exposed model to avoid
+having to set it in config.py:MODEL.
+When you're done. Commit you're changes.
 """
 
 
