@@ -1,18 +1,39 @@
 """Unit tests for the tool-calling loop (``coding_agent/agent.py``).
 
 The loop normally talks to a local LLM proxy; these tests stub the OpenAI
-client so the loop can be exercised without a server running.
+client so the loop can be exercised without a server running. ``proxy
+.resolve_max_context`` is stubbed (autouse) so the loop never lists the proxy's
+models during these tests either.
 """
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from coding_agent import agent
+import pytest
+
+from coding_agent import agent, proxy
 from coding_agent.agent import SYSTEM_PROMPT, run_agent
+
+# A plausible context window for the stubbed discovery in these tests.
+_STUB_CONTEXT = 262144
+
+
+@pytest.fixture(autouse=True)
+def stub_context(monkeypatch):
+    """Prevent the loop from listing the proxy's models during agent tests."""
+    monkeypatch.setattr(proxy, "resolve_max_context", lambda: _STUB_CONTEXT)
 
 
 def test_system_prompt_nonempty():
     assert SYSTEM_PROMPT.strip()
+
+
+def test_reports_discovered_context_window(capsys, monkeypatch):
+    """``run_agent`` reports the proxy's discovered context window once."""
+    _install_client(monkeypatch, _Always(_Msg(tool_calls=[])))
+    run_agent("task")
+    out = capsys.readouterr().out
+    assert f"[Proxy] context window: {_STUB_CONTEXT} tokens" in out
 
 
 class _Msg:

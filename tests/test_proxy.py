@@ -1,0 +1,92 @@
+"""Tests for proxy discovery (``coding_agent/proxy.py``).
+
+These never touch the network: ``proxy.client`` is replaced with a stub that
+mimics ``client.models.list()`` and the tool implementations are exercised
+directly, so the whole suite runs without a running LLM proxy.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from coding_agent import proxy
+
+
+def _model(model_id: str, **extra) -> SimpleNamespace:
+    """A stand-in for an SDK ``Model`` carrying ``id`` and any extra fields."""
+    return SimpleNamespace(id=model_id, **extra)
+
+
+def _client(models, monkeypatch) -> None:
+    """Patch ``proxy.client`` with a stub exposing ``models.list().data``."""
+    page = SimpleNamespace(data=list(models))
+    listing = SimpleNamespace(list=lambda: page)
+    monkeypatch.setattr(proxy, "client", SimpleNamespace(models=listing))
+
+
+def test_prefers_openai_context_window_field(monkeypatch):
+    # The model carries both the OpenAI-standard field and llama.cpp's meta,
+    # and the OpenAI field must win.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _model_ = _model("configured", context_window=128000, meta={"n_ctx": 999})
+    _client([_model_], monkeypatch)
+    assert proxy.resolve_max_context() == 128000
+
+
+def test_falls_back_to_llamacpp_meta_n_ctx(monkeypatch):
+    # No ``context_window`` -> fall back to ``meta.n_ctx``.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _model_ = _model("configured", meta={"n_ctx": 262144})
+    _client([_model_], monkeypatch)
+    assert proxy.resolve_max_context() == 262144
+
+
+def test_reads_off_configured_model(monkeypatch):
+    # The configured model is one of several exposed; its window is returned.
+    monkeypatch.setattr(proxy, "MODEL", "the-configured-one")
+    others = [_model("first", meta={"n_ctx": 111})]
+    configured = _model("the-configured-one", meta={"n_ctx": 222})
+    _client([*others, configured], monkeypatch)
+    assert proxy.resolve_max_context() == 222
+
+
+def test_falls_back_to_first_when_configured_absent(monkeypatch):
+    # The configured name matches none of the exposed models (as with the
+    # running proxy, where ``MODEL`` is a nickname), so the first exposed model
+    # is used.
+    monkeypatch.setattr(proxy, "MODEL", "ornith-1.5:35b-a3b")
+    exposed = [
+        _model("/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf", meta={"n_ctx": 262144})
+    ]
+    _client(exposed, monkeypatch)
+    assert proxy.resolve_max_context() == 262144
+
+
+def test_case_insensitive_match(monkeypatch):
+    # A case/whitespace mismatch on the configured model still resolves exactly.
+    monkeypatch.setattr(proxy, "MODEL", "  Ornith-1.5 ")
+    exact = _model("Ornith-1.5", meta={"n_ctx": 4096})
+    wrong = _model("other", meta={"n_ctx": 1})
+    _client([wrong, exact], monkeypatch)
+    assert proxy.resolve_max_context() == 4096
+
+
+def test_no_models_raises(monkeypatch):
+    _client([], monkeypatch)
+    with pytest.raises(RuntimeError, match="no models"):
+        proxy.resolve_max_context()
+
+
+def test_missing_both_fields_raises(monkeypatch):
+    # A model with neither ``context_window`` nor ``meta`` is a hard error.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured")], monkeypatch)
+    with pytest.raises(RuntimeError, match="neither"):
+        proxy.resolve_max_context()
+
+
+def test_context_window_cast_to_int(monkeypatch):
+    # A string-valued window (some proxies send it as text) is coerced to int.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", context_window="8192")], monkeypatch)
+    assert proxy.resolve_max_context() == 8192

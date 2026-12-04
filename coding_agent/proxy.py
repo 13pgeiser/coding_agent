@@ -1,0 +1,90 @@
+"""Discovery helpers for the running LLM proxy.
+
+The agent loop talks to a *local* OpenAI-compatible proxy (see
+:mod:`coding_agent.config`). Different proxies report model metadata in
+different ways, so :func:`resolve_max_context` discovers the model's context
+window (in tokens) in a proxy-agnostic way:
+
+* it prefers the OpenAI-standard ``context_window`` field, then
+* falls back to llama.cpp's ``meta.n_ctx`` (the running proxy reports that,
+  e.g. ``n_ctx=262144``).
+
+The value is read off the configured model (:data:`coding_agent.config.MODEL`)
+when the proxy exposes it, otherwise off the first exposed model -- so the
+context window can be discovered without having to set ``config.py:MODEL``.
+"""
+
+from .config import MODEL, client
+
+__all__ = ["resolve_max_context"]
+
+
+def _list_models() -> list:
+    """Return the models the proxy currently exposes."""
+    return list(client.models.list().data)
+
+
+def _select_model(models: list, target: str):
+    """Pick the model matching ``target`` (the configured model), if present.
+
+    The configured model is matched first (exactly, then case/space
+    insensitively, then as a substring in either direction); if none of those
+    match -- for example the configured name is a nickname that differs from the
+    proxy's -- the first exposed model is used. That is what lets the context
+    window be discovered without having to set ``config.py:MODEL`` exactly.
+    """
+    if not models:
+        raise RuntimeError("the proxy exposed no models; cannot resolve context window")
+
+    for model in models:
+        if model.id == target:
+            return model
+
+    normalized = target.strip().lower()
+    for model in models:
+        if model.id.strip().lower() == normalized:
+            return model
+
+    lowered = [model.id.strip().lower() for model in models]
+    for model, key in zip(models, lowered, strict=False):
+        if key and (target in key or key in target.lower()):
+            return model
+
+    return models[0]
+
+
+def _context_window_for(model) -> int:
+    """Return the context window (in tokens) reported for a single model."""
+    # OpenAI-standard field (some proxies / newer API versions expose it).
+    context_window = getattr(model, "context_window", None)
+    if context_window is not None:
+        return int(context_window)
+
+    # llama.cpp proxies surface the window under ``meta.n_ctx``. ``meta`` is a
+    # plain dict when parsed from JSON, but guard for object-like access too.
+    meta = getattr(model, "meta", None)
+    if meta is not None:
+        n_ctx = (
+            meta.get("n_ctx")
+            if isinstance(meta, dict)
+            else getattr(meta, "n_ctx", None)
+        )
+        if n_ctx is not None:
+            return int(n_ctx)
+
+    raise RuntimeError(
+        f"proxy model {model.id!r} exposes neither 'context_window' nor 'meta.n_ctx'"
+    )
+
+
+def resolve_max_context(model: str | None = None) -> int:
+    """Discover the model's context window (in tokens) from the proxy.
+
+    Prefers the OpenAI-standard ``context_window`` field, then falls back to
+    llama.cpp's ``meta.n_ctx``. Reads the value off the configured model
+    (:data:`coding_agent.config.MODEL`, or ``model`` when given) if the proxy
+    exposes it, otherwise off the first exposed model -- so it does not have to
+    be set in ``config.py:MODEL``.
+    """
+    target = model if model is not None else MODEL
+    return _context_window_for(_select_model(_list_models(), target))

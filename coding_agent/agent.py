@@ -12,6 +12,7 @@ from openai.types.chat.chat_completion_message_function_tool_call import (
     ChatCompletionMessageFunctionToolCall,
 )
 
+from . import proxy
 from .config import MODEL, client
 from .tools import TOOLS, execute_tool
 
@@ -39,6 +40,11 @@ def run_agent(task: str, max_steps: int = 100):
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": task},
     ]
+
+    # Discover the proxy's context window (in tokens) once, up front, so the
+    # loop knows the model's budget without hard-coding it in config.py:MODEL.
+    max_context = proxy.resolve_max_context()
+    print(f"[Proxy] context window: {max_context} tokens")
 
     for step in range(max_steps):
         response = client.chat.completions.create(

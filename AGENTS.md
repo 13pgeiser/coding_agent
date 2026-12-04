@@ -114,8 +114,9 @@ entry point that runs the agent on the hardcoded task.
 
 ```
 coding_agent/
-├── __init__.py      # public API: run_agent, TOOLS, execute_tool, ...
+├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
 ├── config.py        # OpenAI client, base URL, and model (proxy settings)
+├── proxy.py         # discover the proxy's context window (resolve_max_context)
 ├── agent.py         # the hand-rolled tool-calling loop (run_agent)
 └── tools/
     ├── __init__.py  # re-exports TOOLS / execute_tool / TOOL_FUNCTIONS

@@ -10,6 +10,7 @@ Public API::
 from .agent import SYSTEM_PROMPT, run_agent
 from .cli import DEFAULT_PROMPT, main
 from .config import MODEL, client
+from .proxy import resolve_max_context
 from .tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
 __all__ = [
@@ -21,6 +22,7 @@ __all__ = [
     "client",
     "execute_tool",
     "main",
+    "resolve_max_context",
     "run_agent",
 ]
 

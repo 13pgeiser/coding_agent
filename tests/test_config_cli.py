@@ -31,7 +31,15 @@ def test_default_prompt_nonempty():
 
 
 def test_public_api_is_exported():
-    for name in ("run_agent", "TOOLS", "execute_tool", "MODEL", "client", "main"):
+    for name in (
+        "run_agent",
+        "TOOLS",
+        "execute_tool",
+        "resolve_max_context",
+        "MODEL",
+        "client",
+        "main",
+    ):
         assert name in coding_agent.__all__
         assert hasattr(coding_agent, name)
 
