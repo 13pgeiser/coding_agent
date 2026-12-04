@@ -11,40 +11,15 @@ from . import run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-When running with hipfire engine, the process starts and works a while but
-suddenly, the tool stops after a reasoning chapter with an empty
-Answer box. An example is below. Can you investigate and maybe fix?
-
----
-
-But wait, is that what the user wants? "a specific string to ask for a
-particular model" — yes, they want to ask for a particular model.
- If the string matches, we ask for that model. If it doesn't match 
- but is a nickname, we fall back. This is the existing behavior for
-  context discovery, so it's consistent.
-
-OK here's my concern though. Let me reconsider whether to send the 
-resolved id or the configured string. 
-
-Let me look at this from a different angle. What does the proxy 
-actually accept? The proxy is an OpenAI-compatible server. It exposes 
-a list of models via `/v1/models`. When you make a completion request,
- you specify `model` in the request body. The proxy matches this against 
- its known models.
-
-In the test stub, the exposed model is 
-`/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf`. This is what the proxy
- knows. So the completion request should use this id.
-
-When `MODEL = None` (auto-discovery), we pick the 
-first model → "/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf".
-
-When `MODEL = "ornith-
-
-╭─ Answer ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│                                                                                                                                                                                          │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-phoenix@ai350:~/pgeiser/ai/coding_agent$ 
+Robustness: can you verify that the output of the tools (all of them)
+will fit in the COMPACT_MARGIN? If not, a clear error message is
+certainly the best thing to do. Maybe it's better to have an
+OUTPUT_MARGIN separately for that (instead of re-using COMPACT_MARGIN).
+I let you decice what's best.
+Moreover, please add precise display of the current conext size vs
+max context size for each step. If it's possible, retrieve it from
+the API, it will be more precise than counting ourselves.
+Update AGENTS.md and commit you're changes when you're done.
 """
 
 
