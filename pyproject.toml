@@ -20,6 +20,33 @@ build-backend = "setuptools.build_meta"
 [setuptools]
 packages = ["coding_agent", "coding_agent.tools"]
 
+# Ruff (lint + format) configuration. Kept in this single, repo-root
+# ``pyproject.toml`` so that ``make lint`` (which runs ``ruff check .`` from the
+# repository root) applies the same ruleset to every file, including the ones
+# under ``coding_agent/`` and ``tests/`` (there is no longer a nested
+# ``coding_agent/pyproject.toml`` to shadow it).
+[tool.ruff]
+line-length = 88
+indent-width = 4
+target-version = "py311"
+
+[tool.ruff.lint]
+# Add high-value rules on top of Ruff's defaults
+extend-select = [
+  "I",    # isort (import sorting)
+  "UP",   # pyupgrade (modern Python syntax)
+  "B",    # flake8-bugbear (likely bugs and design problems)
+  "BLE",  # flake8-blind-except (catches the blind ``except`` we noqa below)
+  "SIM",  # flake8-simplify (cleaner control flow/expressions)
+  "C4",   # flake8-comprehensions (better list/dict/set comprehensions)
+  "RUF",  # Ruff-specific rules
+]
+ignore = []
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
 [tool.pytest.ini_options]
 # Tests live in the top-level ``tests`` directory (outside the shipped package)
 # and are collected/run with `./venv/bin/python -m pytest` (see `make test`).
