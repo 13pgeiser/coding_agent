@@ -157,6 +157,45 @@ cleaned up deliberately:
 These are the same guarantees the agent loop needs so that each step starts from
 a clean process state and a slow or hanging command can never wedge the loop.
 
+## Context window / compaction
+
+The loop talks to a proxy whose **context window** (in tokens) is discovered
+once up front via `coding_agent/proxy.py:resolve_max_context` (prefers the
+OpenAI-standard `context_window` field, then falls back to llama.cpp's
+`meta.n_ctx`; here the running proxy reports `n_ctx=262144`).
+
+Token counts use [`tiktoken`](https://github.com/openai/tiktoken) — OpenAI's
+byte-level BPE tokenizer — via `coding_agent/tokenizer.py:count_tokens`, so the
+budget accounts for the *full* payload (system prompt, user turn, every
+assistant message and tool result, including tool-call ids/names/arguments),
+not just the latest turn.
+
+As history grows the loop keeps a **safety budget**: while
+`max_context - COMPACT_MARGIN` tokens remain it runs freely; once the budget is
+spent it compacts (compressing older turns) before requesting the next step.
+
+- **Compaction margin** is configurable in `config.py:COMPACT_MARGIN` (default
+  `32768`). While under it the loop runs without interruption; once spent it
+  compacts before the next step.
+- Compaction is scored, not hard-coded. `coding_agent/compaction.py` offers two
+  strategies and picks the one most likely to let the task continue correctly:
+
+  - **`summarize`** — asks the model to write a prose summary of the older
+    turns (highest-success when the proxy supports reasoning, since it preserves
+    the most task intent).
+  - **`trim`** — deterministically drops the oldest turns (system prompt and
+    the most recent turns are always kept). Chosen when summarization is
+    unavailable, so compaction never fails just because the proxy lacks a
+    reasoning capability.
+
+  The chosen strategy is reported on the console (e.g.
+  `Proxy compacted (trim): dropped oldest turn(s)...`), and a failed compaction
+  is non-fatal (the loop warns rather than aborting).
+
+- Precise token counting (`coding_agent/tokenizer.py:count_tokens`,
+  `tokens_in_messages`) and compaction (`coding_agent/compaction.py`) are
+  exposed from the package namespace.
+
 ## Structure
 
 The Python code lives in the `coding_agent` package; `main.py` is just a thin
@@ -165,8 +204,10 @@ entry point that runs the agent on the hardcoded task.
 ```
 coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
-├── config.py        # OpenAI client, base URL, and model (proxy settings)
-├── proxy.py         # discover the proxy's context window (resolve_max_context)
+├── config.py        # OpenAI client, base URL, model, compaction margin (proxy settings)
+├── proxy.py         # discover the proxy's context window / reasoning support
+├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
+├── compaction.py    # conversation compaction + strategy scoring (compact_conversation)
 ├── agent.py         # the hand-rolled tool-calling loop (run_agent) + Rich console output
 └── tools/
     ├── __init__.py  # re-exports TOOLS / execute_tool / TOOL_FUNCTIONS

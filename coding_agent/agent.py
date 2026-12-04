@@ -26,13 +26,16 @@ from rich.console import Console
 from rich.panel import Panel
 
 from . import proxy
+from .compaction import CompactionResult, compact_conversation
 from .config import (
+    COMPACT_MARGIN,
     MAX_STEPS,
     MODEL,
     REASONING_EFFORT,
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
+from .tokenizer import tokens_in_messages
 from .tools import TOOLS, execute_tool
 
 SYSTEM_PROMPT = (
@@ -85,6 +88,12 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
         console.print(f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]")
 
     for step in range(max_steps):
+        # Before requesting the next step, make sure the conversation still fits
+        # within the proxy's context budget. Once the budget is spent, compact
+        # (compressing the older turns) so the model can keep the task going
+        # without overflowing the context window.
+        _maybe_compact(console, messages, max_context)
+
         message, _ = _run_completion(console, messages, reasoning_effort)
 
         # The model's reasoning was already shown live as it was streamed in
@@ -146,6 +155,63 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
             )
 
     console.print("[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center")
+
+
+def _maybe_compact(
+    console: Console,
+    messages: list[ChatCompletionMessageParam],
+    max_context: int,
+    *,
+    budget: int | None = None,
+    supported: bool | None = None,
+) -> CompactionResult | None:
+    """Compact ``messages`` in place if it has grown past the context budget.
+
+    The budget is ``max_context - COMPACT_MARGIN`` tokens. While the conversation
+    fits, nothing happens; once it exceeds the budget the loop compacts (choosing
+    the highest-success strategy) so the next step can run without overflowing
+    the proxy's context window. Returns the :class:`CompactionResult`, or
+    ``None`` when no compaction was needed.
+    """
+    if budget is None:
+        budget = max_context - COMPACT_MARGIN
+
+    # Free to run: still within the safety budget.
+    if tokens_in_messages(messages) <= budget:
+        return None
+
+    # Not enough turns to compact (system prompt + task only).
+    if len(messages) <= 2:
+        console.print(
+            "[yellow]Stopped[/yellow]: Context budget exhausted with no "
+            "conversation to compact.",
+            justify="center",
+        )
+        return None
+
+    # Probe the proxy's reasoning support (once per compaction) to score the
+    # compaction strategy; summarization is only viable when it is supported.
+    if supported is None:
+        supported = proxy.supports_reasoning()
+
+    try:
+        result = compact_conversation(
+            messages,
+            budget=budget,
+            max_context=max_context,
+            supported=supported,
+        )
+    except RuntimeError as e:
+        # A failed compaction is non-fatal: warn the model rather than abort.
+        console.print(f"[yellow]Compaction warning[/yellow]: {e}", style="yellow")
+        return None
+
+    console.print(
+        f"[dim]Proxy[/dim] compacted ({result.strategy}): {result.reason} "
+        f"({result.dropped_tokens} tokens -> {result.kept_count} message(s))",
+        style="yellow",
+    )
+    return result
 
 
 def _run_completion(

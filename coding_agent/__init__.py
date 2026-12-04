@@ -18,6 +18,7 @@ from .config import (
     client,
 )
 from .proxy import resolve_max_context, supports_reasoning
+from .tokenizer import count_tokens, tokens_in_messages
 from .tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
 __all__ = [
@@ -31,11 +32,13 @@ __all__ = [
     "TOOL_FUNCTIONS",
     "TOOL_OUTPUT_MAX_LINES",
     "client",
+    "count_tokens",
     "execute_tool",
     "main",
     "resolve_max_context",
     "run_agent",
     "supports_reasoning",
+    "tokens_in_messages",
 ]
 
 __version__ = "0.1.0"

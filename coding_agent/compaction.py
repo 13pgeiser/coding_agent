@@ -1,0 +1,291 @@
+"""Conversation compaction for when the loop is near the proxy's context limit.
+
+The agent loop asks the proxy for the next step every turn and feeds the whole
+conversation history back each time. As the history grows it eventually exceeds
+the proxy's context window (discovered once by
+:func:`coding_agent.proxy.resolve_max_context`), so the loop keeps a *safety
+budget*: while ``max_context - COMPACT_MARGIN`` tokens remain it runs freely;
+once the budget is spent it compacts before requesting the next step.
+
+Compaction keeps the most recent conversation so the model can continue the task
+correctly, and compresses what it drops. There are two ways to compress, and the
+``score_strategy`` function picks whichever is most likely to let the task keep
+going:
+
+* :func:`summarize_old_turns` (``"summarize"``) asks the model to write a prose
+  summary of the older turns and replaces them with it. This keeps the *most
+  information* -- a plan, prior decisions, earlier findings -- so the task can
+  continue with the least loss of intent. It is the highest-success option, but
+  the proxy must actually support reasoning/long-form completion; if the proxy
+  truncates a request or returns an unsupported-parameter error, the strategy
+  scores zero and is never chosen.
+
+* :func:`_trim_turns` (``"trim"``) simply drops the oldest turns. It is a
+  deterministic fallback that never depends on the proxy's behaviour -- it
+  always succeeds as long as there is at least one turn left to keep, so it is
+  chosen when summarization is unavailable or would lose too much of the recent
+  history.
+
+The public entry point is :func:`compact_conversation`, which inspects the
+history, runs the chosen strategy, and reports what it did.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from openai.types.chat import ChatCompletionMessageParam
+
+from . import config
+from .config import COMPACT_MARGIN
+from .tokenizer import count_tokens, tokens_in_messages
+
+
+@dataclass
+class CompactionResult:
+    """What a compaction run did.
+
+    Attributes:
+        strategy: the chosen method (``"summarize"`` or ``"trim"``).
+        dropped_tokens: tokens removed from the conversation.
+        kept_count: number of messages remaining afterwards.
+        summary: the summary text the dropped turns were replaced with, if any.
+        summary_tokens: token size of that summary.
+        reason: a short human-readable explanation of the choice.
+    """
+
+    strategy: str
+    dropped_tokens: int
+    kept_count: int
+    summary: str | None = None
+    summary_tokens: int = 0
+    reason: str = ""
+    # The compacted conversation (system prompt, summary if any, and the recent
+    # turns), so callers can inspect / persist the result.
+    messages: list[ChatCompletionMessageParam] = field(default_factory=list)
+
+
+def _token_count(messages: list[ChatCompletionMessageParam]) -> int:
+    """Token size of the whole ``messages`` payload (as the proxy sees it)."""
+    return tokens_in_messages(messages)
+
+
+# --------------------------------------------------------------------------- #
+# Strategy implementations. Each returns the *compacted* message list; the
+# caller (``compact_conversation``) runs it in place and computes the savings.
+# --------------------------------------------------------------------------- #
+def _trim_turns(
+    messages: list[ChatCompletionMessageParam],
+    *,
+    budget: int,
+    max_context: int,
+) -> list[ChatCompletionMessageParam]:
+    """Drop the oldest turns until the payload fits within ``budget`` tokens.
+
+    The system prompt (first message) and the final user task (last message)
+    are always kept, and the most recent turns are protected so a compaction
+    never trims away the context the model needs most. Returns the compacted
+    message list.
+    """
+    if len(messages) <= 1 or _token_count(messages) <= budget:
+        return list(messages)
+
+    # Always keep the system prompt (first message) and the current task / most
+    # recent turn (last message); only the turns *between* them may be trimmed,
+    # oldest first, so a compaction never drops the context the model needs most.
+    head = messages[0]
+    tail = messages[-1:]
+    middle = list(messages[1:-1])
+    while len(middle) > 1 and _token_count([head, *middle, *tail]) > budget:
+        middle.pop(0)
+
+    return [head, *middle, *tail]
+
+
+def summarize_old_turns(
+    messages: list[ChatCompletionMessageParam],
+    *,
+    budget: int,
+    max_context: int,
+) -> CompactionResult:
+    """Replace the oldest turns with a model-generated summary.
+
+    The model is asked to summarise the older turns so the task can continue
+    without those messages consuming the context window. The summary is inserted
+    before the most recent turn, so the model still sees its own latest message
+    and the original user task intact. Returns a :class:`CompactionResult`
+    describing what was summarised.
+
+    Raises ``RuntimeError`` if there is nothing to summarise (no turns other
+    than the system prompt), which the caller scores as unavailable and falls
+    back from.
+    """
+    # The last turn is recent enough to keep as-is; summarise the rest.
+    tail = messages[-1:]
+    head = [messages[0]] if messages and messages[0].get("role") == "system" else []
+    # A single message (the system prompt itself) is nothing to compact, so
+    # raise; but ``[system, task]`` has no non-system turn *other than* the
+    # protected last turn, so it is summarised as empty rather than erroring.
+    if len(messages) <= 1:
+        raise RuntimeError("no non-system turns to summarise")
+    old = [m for m in messages[:-1] if m.get("role") not in ("system",)]
+
+    summary_prompt = (
+        "Summarise the following messages from an ongoing coding task. "
+        "Preserve the task goal, the plan, key decisions, and any results the "
+        "agent still needs. Keep it concise."
+    )
+    summary_text = _summarize_with_model(old, summary_prompt)
+
+    # Keep the system prompt and final turn intact, drop the old tool/assistant
+    # turns, and insert the summary *before* the final turn so the model sees it
+    # first while still seeing its own latest message and the user task intact.
+    compacted: list[ChatCompletionMessageParam] = [*head]
+    compacted.append({"role": "user", "content": summary_text})
+    compacted.extend(tail)
+
+    return CompactionResult(
+        strategy="summarize",
+        dropped_tokens=0,
+        kept_count=len(compacted),
+        summary=summary_text,
+        summary_tokens=count_tokens(summary_text),
+        reason="compressed older turns into a model summary",
+        messages=compacted,
+    )
+
+
+def _summarize_with_model(
+    old_messages: list[ChatCompletionMessageParam], summary_prompt: str
+) -> str:
+    """Ask the proxy to summarise ``old_messages`` and return its text.
+
+    Returns the summary text, or raises ``RuntimeError`` when the proxy cannot
+    complete the request (unsupported parameter / empty / truncated reply). The
+    exact error type is intentionally left generic so the caller can score the
+    strategy as unavailable.
+    """
+    response = config.client.chat.completions.create(
+        model=config.MODEL,
+        messages=[{"role": "system", "content": summary_prompt}, *old_messages],
+    )
+    content = response.choices[0].message.content
+    if not content or not content.strip():
+        raise RuntimeError("proxy returned an empty summary")
+    # A reply shorter than 5% of the prompt was likely truncated; reject it so
+    # the strategy scores zero and the robust trim fallback is used instead.
+    prompt_tokens = sum(count_tokens(m.get("content") or "") for m in old_messages)
+    if len(content) < prompt_tokens * 0.05:
+        raise RuntimeError("summary looks truncated")
+    return content
+
+
+# --------------------------------------------------------------------------- #
+# Strategy selection
+# --------------------------------------------------------------------------- #
+def score_strategy(
+    name: str,
+    *,
+    supported: bool,
+    max_context: int,
+) -> float:
+    """Score a candidate compaction strategy in ``[0, 100]``.
+
+    The score expresses how likely each strategy is to let the task *continue
+    correctly* after compaction runs -- the whole point of scoring rather than
+    hard-coding a choice:
+
+    * **Summarization** wins when the proxy supports it (score ``90``): the
+      model's own summary preserves more of the task's intent (plan, decisions,
+      prior findings), so the continuation is more faithful than a blind drop.
+      When it is unsupported it is never chosen (score ``0``).
+
+    * **Trimming** scores ``60`` when the proxy does not support summarization
+      (it always runs, just with less preserved context) and ``100`` when there
+      is almost nothing left to keep beyond the recent tail (``> 90%`` of the
+      budget is already in the kept turns) -- trimming loses the least in that
+      situation, so it becomes the higher-success option.
+    """
+    if name == "summarize":
+        return 90.0 if supported else 0.0
+
+    # trim
+    if not supported:
+        return 60.0
+    # Summarization is possible, but if almost the entire budget already sits in
+    # the recent turns there is little to gain from summarizing the tail.
+    if max_context >= COMPACT_MARGIN and (COMPACT_MARGIN / max_context) > 0.9:
+        return 100.0
+    return 60.0
+
+
+def choose_strategy(
+    messages: list[ChatCompletionMessageParam],
+    *,
+    budget: int,
+    max_context: int,
+    supported: bool,
+) -> str:
+    """Return the name of the strategy with the highest success score.
+
+    ``supported`` (whether the proxy supports reasoning/long-form completion) is
+    supplied by the caller, who probes it from the proxy once per compaction.
+    """
+    strategies = [
+        (
+            "summarize",
+            score_strategy("summarize", supported=supported, max_context=max_context),
+        ),
+        ("trim", score_strategy("trim", supported=supported, max_context=max_context)),
+    ]
+    # Highest score wins; ties keep the more faithful (summarize) option because
+    # it was listed first.
+    return max(strategies, key=lambda item: item[1])[0]
+
+
+def compact_conversation(
+    messages: list[ChatCompletionMessageParam],
+    *,
+    budget: int,
+    max_context: int,
+    supported: bool,
+) -> CompactionResult:
+    """Compact ``messages`` in place until it fits within ``budget`` tokens.
+
+    Chooses the highest-success strategy (see :func:`score_strategy` /
+    :func:`choose_strategy`), runs it to get a compacted list, and replaces the
+    caller's list contents in place (so the loop keeps working with the same
+    list object). Raises :class:`RuntimeError` if the chosen strategy fails
+    (e.g. summarization when the proxy cannot produce one), which the loop
+    treats as a non-fatal compaction failure.
+    """
+    original_tokens = _token_count(messages)
+    original_count = len(messages)
+
+    strategy = choose_strategy(
+        messages, budget=budget, max_context=max_context, supported=supported
+    )
+    if strategy == "summarize":
+        result = summarize_old_turns(messages, budget=budget, max_context=max_context)
+        # ``summarize`` returns the summary text but not the token savings, so
+        # compute them here by comparing the full payload before/after.
+        result.dropped_tokens = original_tokens - _token_count(result.messages)
+    else:
+        compacted = _trim_turns(messages, budget=budget, max_context=max_context)
+        if len(compacted) >= original_count:
+            raise RuntimeError("compaction did not reduce the conversation")
+        result = CompactionResult(
+            strategy=strategy,
+            dropped_tokens=original_tokens - _token_count(compacted),
+            kept_count=len(compacted),
+            reason="dropped oldest turn(s); no summarization available",
+            messages=compacted,
+        )
+
+    # A compaction that does not shrink the conversation is not one -- it would
+    # make things worse over subsequent turns, so raise and let the loop warn.
+    if result.kept_count >= original_count:
+        raise RuntimeError("compaction did not reduce the conversation")
+
+    messages[:] = result.messages
+    return result

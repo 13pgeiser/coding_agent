@@ -41,4 +41,14 @@ TOOL_OUTPUT_MAX_LINES = 50
 # whole process tree it started is terminated and a clear error is returned.
 SHELL_TIMEOUT = 120
 
+# Token margin that bounds how close to the proxy's context window the loop
+# lets the conversation get before it compacts. While ``max_context - COMPACT_MARGIN``
+# tokens remain the loop runs freely; once the budget is spent it compacts
+# (compressing older turns) before requesting the next step. Set to 32768 so
+# there is always a large chunk of recent history retained, and the model has
+# room to request tools and stream a response without hitting the limit mid-turn.
+# Configurable here in one place so operators can tune the retention/robustness
+# trade-off without touching the loop.
+COMPACT_MARGIN = 32768
+
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
