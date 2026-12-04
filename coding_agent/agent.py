@@ -3,16 +3,27 @@
 A small, hand-rolled loop that repeatedly asks the local LLM for the next step
 and executes any tools it requests until it stops asking for tools.
 
-Responses are streamed so the model's *reasoning* (its "thinking") can be shown
-live in the console as it is produced. A tool's full output is always fed back
-to the model; only what is printed to the console is capped (see
-``config.py:TOOL_OUTPUT_MAX_LINES``).
+Output is rendered with the ``rich`` library so the three kinds of console
+output are visually distinct -- the model's *reasoning* (its "thinking"), each
+tool *call/result* as a step, and the final *answer* to the user:
+
+* **Reasoning** streams live, inline, dimmed, so it reads as a private stream
+  of thought rather than output.
+* **Steps** are grouped with ``rich`` horizontal rules and every tool call /
+  result is wrapped in a ``rich`` panel with a coloured title, so the command
+  output is obvious at a glance.
+* The final **answer** is shown in its own panel.
+
+A tool's full output is always fed back to the model; only what is printed to
+the console is capped (see ``config.py:TOOL_OUTPUT_MAX_LINES``).
 """
 
 import json
 from typing import cast
 
 from openai.types.chat import ChatCompletionMessageParam
+from rich.console import Console
+from rich.panel import Panel
 
 from . import proxy
 from .config import (
@@ -31,10 +42,10 @@ SYSTEM_PROMPT = (
     "- run_shell: Execute a shell command (e.g., run python scripts, pytest, ls, git) (bash, 120s timeout).\n"
     "- write_file: Write or overwrite a file with given content. Creates parent directories if needed.\n"
     "- read_file: Read the contents of a file, optionally a 1-indexed start_line..end_line range.\n"
-    "- edit_file: Replace the first unique old_string with new_string, or replace a 1-indexed start_line..end_line range with new_string.\n"
+    "- edit_file: Replace the first occurrence of old_string with new_string, or replace a 1-indexed start_line..end_line range with new_string. Provide either the string pair or the line range, not both.\n"
     "- glob: Find files matching a glob pattern, optionally under a path.\n"
     "- list_dir: List the entries in a directory, marking each as a directory or a file.\n"
-    "- append_file: Append content to a file, creating it if it does not exist.\n"
+    "- append_file: Append content to a file, creating it if it does not exist. Does not modify existing content.\n"
     "- multi_edit: Apply multiple unique old_string -> new_string replacements to a single file in one call.\n"
     "- grep: Search file contents for a regex pattern, returning 'path:line:content' for each match.\n"
     "- delete_file: Delete a file.\n"
@@ -54,6 +65,9 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
     if max_steps is None:
         max_steps = MAX_STEPS
 
+    console = Console()
+    console.rule("[b]Coding Agent[/b]", style="bold blue")
+
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": task},
@@ -62,16 +76,16 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
     # Discover the proxy's context window (in tokens) once, up front, so the
     # loop knows the model's budget without hard-coding it in config.py:MODEL.
     max_context = proxy.resolve_max_context()
-    print(f"[Proxy] context window: {max_context} tokens")
+    console.print(f"[dim]Proxy[/dim] context window: [b]{max_context} tokens[/b]")
 
     # Only send ``reasoning_effort`` when the model reports that it supports
     # reasoning; sending it to a non-reasoning model is unsupported.
     reasoning_effort = REASONING_EFFORT if proxy.supports_reasoning() else None
     if reasoning_effort:
-        print(f"[Proxy] reasoning effort: {reasoning_effort}")
+        console.print(f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]")
 
     for step in range(max_steps):
-        message, _ = _run_completion(messages, reasoning_effort)
+        message, _ = _run_completion(console, messages, reasoning_effort)
 
         # The model's reasoning was already shown live as it was streamed in
         # (see ``_run_completion``); here we only append its turn (content +
@@ -82,7 +96,15 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
 
         # If the model didn't call a tool, it's finished and replying to the user
         if not tool_calls:
-            print(f"\n[Done]: {message.get('content')}")
+            console.print()
+            console.print(
+                Panel(
+                    message.get("content") or "",
+                    title="[b]Answer[/b]",
+                    title_align="left",
+                    style="bold green",
+                )
+            )
             return
 
         # Execute every tool the model requested.
@@ -97,14 +119,21 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
             else:
                 func_name = tool_call["function"]["name"]
                 func_args = json.loads(tool_call["function"]["arguments"] or "{}")
-                print(f"[Step {step + 1}] Calling {func_name}({func_args})")
+                console.print(
+                    f"[dim]Step {step + 1}[/dim] "
+                    f"Calling [cyan]{func_name}[/cyan][dim]({func_args})[/dim]"
+                )
                 result = execute_tool(func_name, func_args)
 
             # Cap only what is printed to the console; the full output is already
             # stored in ``result`` and fed back into the conversation below.
-            print(
-                f"[Step {step + 1}] {func_name} output:\n"
-                f"{_truncate_lines(result, TOOL_OUTPUT_MAX_LINES)}"
+            console.print(
+                Panel(
+                    _truncate_lines(result, TOOL_OUTPUT_MAX_LINES),
+                    title=f"[b]Step {step + 1}[/b] · [cyan]{func_name}[/cyan] output",
+                    title_align="left",
+                    style="default",
+                )
             )
 
             # Feed the tool output back into the conversation history
@@ -116,18 +145,20 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                 }
             )
 
-    print("\n[Stopped]: Reached maximum steps.")
+    console.print("[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center")
 
 
 def _run_completion(
+    console: Console,
     messages: list[ChatCompletionMessageParam],
     reasoning_effort: str | None,
 ) -> tuple[AssistantMessage, str]:
     """Run one streamed completion and return ``(message, reasoning)``.
 
     Streams the response so the model's reasoning can be shown live. Reasoning
-    fragments are printed live as they arrive: proxies differ in convention, so
-    both are checked -- OpenAI o-series expose ``delta.reasoning`` while
+    fragments are printed live as they arrive (inline, dimmed, so they read as
+    a private stream of thought): proxies differ in convention, so both are
+    checked -- OpenAI o-series expose ``delta.reasoning`` while
     llama.cpp proxies surface each fragment under
     ``delta.model_extra["reasoning_content"]``. Content and function tool calls
     are accumulated and returned in a normalised assistant message ready to
@@ -166,7 +197,7 @@ def _run_completion(
                 reasoning = extra.get("reasoning_content")
             if reasoning:
                 reasoning_parts.append(reasoning)
-                print(reasoning, end="", flush=True)
+                console.print(reasoning, end="", style="italic dim")
 
             content = getattr(delta, "content", None)
             if content:
@@ -189,7 +220,7 @@ def _run_completion(
                         entry["arguments"] += fn.arguments
 
     if reasoning_parts:
-        print()  # newline after the live reasoning stream
+        console.print()  # newline after the live reasoning stream
 
     tool_call_list = [
         {

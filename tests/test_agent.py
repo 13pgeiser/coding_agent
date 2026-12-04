@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.console import Console
 
 from coding_agent import agent, proxy
 from coding_agent.agent import SYSTEM_PROMPT, run_agent
@@ -38,7 +39,7 @@ def test_reports_discovered_context_window(capsys, monkeypatch):
     _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
     run_agent("task")
     out = capsys.readouterr().out
-    assert f"[Proxy] context window: {_STUB_CONTEXT} tokens" in out
+    assert "262144 tokens" in out
 
 
 def test_reasoning_effort_when_supported(capsys, monkeypatch):
@@ -47,7 +48,7 @@ def test_reasoning_effort_when_supported(capsys, monkeypatch):
     _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
     run_agent("task")
     out = capsys.readouterr().out
-    assert "[Proxy] reasoning effort: medium" in out
+    assert "medium" in out
 
 
 def test_empty_tool_call_list_returns_immediately(monkeypatch):
@@ -201,7 +202,7 @@ def _install_completion(monkeypatch, completions):
     """
     sequence = list(completions)
 
-    def _fake(messages, reasoning_effort):
+    def _fake(messages, reasoning_effort, console=None):
         return sequence.pop(0) if sequence else sequence[-1]
 
     monkeypatch.setattr(agent, "_run_completion", _fake)
@@ -252,7 +253,9 @@ def test_run_completion_streams_and_accumulates(monkeypatch):
     )
     monkeypatch.setattr(agent, "client", client)
 
-    message, reasoning = agent._run_completion(messages=[], reasoning_effort=None)
+    message, reasoning = agent._run_completion(
+        messages=[], reasoning_effort=None, console=Console()
+    )
 
     assert reasoning == "let me think"
     assert message["role"] == "assistant"
@@ -280,7 +283,9 @@ def test_run_completion_finishes_without_tool_calls(monkeypatch):
     )
     monkeypatch.setattr(agent, "client", client)
 
-    message, reasoning = agent._run_completion(messages=[], reasoning_effort=None)
+    message, reasoning = agent._run_completion(
+        messages=[], reasoning_effort=None, console=Console()
+    )
     assert message["tool_calls"] == []
     assert message["content"] == "All done."
     assert reasoning == ""

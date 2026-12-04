@@ -30,7 +30,8 @@ python3 -m venv venv && \
 ./venv/bin/python main.py
 ```
 
-Requirements are pinned in `requirements.txt` (`openai==3.60.0`).
+Requirements are pinned in `requirements.txt`: `openai==3.60.0` (the OpenAI
+SDK used to talk to the proxy) and `rich==13.9.4` (styling the console output).
 
 ## Linting / formatting
 
@@ -107,6 +108,31 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
   - `apply_patch` (apply a unified-diff patch to a file)
 - Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is always fed back to the model; only the portion printed to the console is capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
 
+## Console output
+
+The loop (`coding_agent/agent.py`) renders with the
+[`rich`](https://github.com/Textualize/rich) library so the three kinds of
+console output are visually distinct, and so a tool's *command output* and the
+model's *reasoning* never blur together:
+
+- **Reasoning** streams **inline and dimmed** (`style="italic dim"`) as it is
+  produced, on its own line, so it reads as a private stream of thought rather
+  than output. It is never double-printed (the live display is the primary
+  path).
+- **Steps** are grouped with a `Coding Agent` horizontal rule and a per-step
+  call line (`Step N Calling tool(args)`); every tool call and its result is
+  wrapped in a coloured **panel** with a title (`Step N · tool output`), and the
+  output text is shown inside the panel body. This is the primary visual
+  separation between command output and reasoning.
+- **The final answer** (the model's closing, tool-call-free turn) is shown in
+  its own titled panel.
+- **Proxy discovery** (context window / reasoning support) is printed as
+  dimmed `[dim]…[/dim]` status lines up front.
+
+Console markup (`[b]`, `[dim]`, etc.) and Rich panels are produced directly;
+pytest's `capsys` capture strips the markup tags, so tests assert on the plain
+text Rich renders rather than the markup.
+
 ## Robustness
 
 `run_shell` is the one tool that can block indefinitely, so it is bounded and
@@ -141,7 +167,7 @@ coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
 ├── config.py        # OpenAI client, base URL, and model (proxy settings)
 ├── proxy.py         # discover the proxy's context window (resolve_max_context)
-├── agent.py         # the hand-rolled tool-calling loop (run_agent)
+├── agent.py         # the hand-rolled tool-calling loop (run_agent) + Rich console output
 └── tools/
     ├── __init__.py  # re-exports TOOLS / execute_tool / TOOL_FUNCTIONS
     ├── schema.py    # tool schemas (declarative, OpenAI function format)
