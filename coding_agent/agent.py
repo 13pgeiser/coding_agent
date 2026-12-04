@@ -73,7 +73,8 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
     for step in range(max_steps):
         message, reasoning = _run_completion(messages, reasoning_effort)
 
-        # Show the model's reasoning live while it is being produced.
+        # Show the model's reasoning under a labelled header, then append its
+        # turn (content + any tool calls) to history.
         if reasoning:
             _print_reasoning(reasoning)
         messages.append(cast(ChatCompletionMessageParam, message))
