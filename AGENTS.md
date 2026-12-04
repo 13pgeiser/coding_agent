@@ -105,7 +105,7 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
   - `grep` (search file contents for a regex, returning `path:line:content` per match)
   - `delete_file` (delete a file)
   - `apply_patch` (apply a unified-diff patch to a file)
-- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. A tool's full output is always fed back to the model; only the portion printed to the console is capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
+- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is always fed back to the model; only the portion printed to the console is capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
 
 ## Structure
 

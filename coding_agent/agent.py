@@ -71,12 +71,11 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
         print(f"[Proxy] reasoning effort: {reasoning_effort}")
 
     for step in range(max_steps):
-        message, reasoning = _run_completion(messages, reasoning_effort)
+        message, _ = _run_completion(messages, reasoning_effort)
 
-        # Show the model's reasoning under a labelled header, then append its
-        # turn (content + any tool calls) to history.
-        if reasoning:
-            _print_reasoning(reasoning)
+        # The model's reasoning was already shown live as it was streamed in
+        # (see ``_run_completion``); here we only append its turn (content +
+        # any tool calls) to history.
         messages.append(cast(ChatCompletionMessageParam, message))
 
         tool_calls = message.get("tool_calls") or []
@@ -127,9 +126,14 @@ def _run_completion(
     """Run one streamed completion and return ``(message, reasoning)``.
 
     Streams the response so the model's reasoning can be shown live. Reasoning
-    fragments (``delta.reasoning``, when the proxy surfaces them) are printed as
-    they arrive; content and function tool calls are accumulated and returned in
-    a normalised assistant message ready to append to ``messages``.
+    fragments are printed live as they arrive: proxies differ in convention, so
+    both are checked -- OpenAI o-series expose ``delta.reasoning`` while
+    llama.cpp proxies surface each fragment under
+    ``delta.model_extra["reasoning_content"]``. Content and function tool calls
+    are accumulated and returned in a normalised assistant message ready to
+    append to ``messages``. The returned ``reasoning`` is the concatenation of
+    all fragments; callers that want to show it may reuse it, but the live
+    display is the primary path so it is never printed twice.
     """
     create_kwargs: dict = {
         "stream": True,
@@ -151,8 +155,15 @@ def _run_completion(
             delta = choice.delta
             finish_reason = choice.finish_reason or finish_reason
 
-            # Live reasoning: print it as it streams in.
+            # Live reasoning: print it as it streams in. Two conventions are in
+            # use across proxies/models: OpenAI o-series expose ``delta.reasoning``,
+            # while llama.cpp proxies surface each fragment under
+            # ``delta.model_extra["reasoning_content"]``. Check both so live
+            # reasoning displays regardless of which convention the proxy uses.
             reasoning = getattr(delta, "reasoning", None)
+            if reasoning is None:
+                extra = getattr(delta, "model_extra", None) or {}
+                reasoning = extra.get("reasoning_content")
             if reasoning:
                 reasoning_parts.append(reasoning)
                 print(reasoning, end="", flush=True)
@@ -199,11 +210,6 @@ def _run_completion(
         "tool_calls": tool_call_list,
     }
     return message, "".join(reasoning_parts)
-
-
-def _print_reasoning(reasoning: str) -> None:
-    """Print collected ``reasoning`` under a labelled header."""
-    print(f"\n[Reasoning] {reasoning}")
 
 
 def _truncate_lines(text: str, max_lines: int) -> str:

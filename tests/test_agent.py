@@ -118,12 +118,37 @@ def test_defaults_to_configured_max_steps(monkeypatch):
 
 
 def test_reasoning_is_displayed(capsys, monkeypatch):
-    """``run_agent`` shows the model's reasoning under a labelled header."""
-    _install_completion(monkeypatch, [(_message(tool_calls=[]), "let me think")])
-    with patch.object(agent, "execute_tool", MagicMock(return_value="ok")):
-        run_agent("task")
+    """``run_agent`` shows the model's reasoning live as it streams in.
+
+    The real proxy surfaces reasoning fragments under
+    ``delta.model_extra["reasoning_content"]`` (rather than the OpenAI
+    ``delta.reasoning``), so this drives the streaming path directly and feeds
+    a ``reasoning_content`` chunk.
+    """
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    chunks = [
+        _chunk(SimpleNamespace(role="assistant", content=None)),
+        _chunk(
+            SimpleNamespace(
+                content=None, model_extra={"reasoning_content": "let me think"}
+            )
+        ),
+        _chunk(SimpleNamespace(content="All done."), finish_reason="stop"),
+    ]
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **kw: iter(chunks))
+        )
+    )
+    monkeypatch.setattr(agent, "client", client)
+    run_agent("task")
     out = capsys.readouterr().out
-    assert "[Reasoning] let me think" in out
+    assert "let me think" in out
 
 
 def test_tool_output_capped_in_console(capsys, monkeypatch):
