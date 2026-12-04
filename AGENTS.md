@@ -75,6 +75,7 @@ tests/
 ├── test_config_cli.py  # proxy config + CLI prompt assembly
 ├── test_impl.py        # each tool implementation + shared helpers
 ├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
+├── test_session.py     # session resuming (checkpoints, replay/resume, corrupt / mismatched files)
 └── test_tools.py       # execute_tool dispatch + tool schema shapes
 ```
 
@@ -187,6 +188,41 @@ future improvements and debugging sessions:
   exception at the top level (a crash the loop could not catch) -- and a
   Ctrl-C (`KeyboardInterrupt`) -- is appended to the log before the
   interpreter prints it and exits.
+
+## Session resuming
+
+An interrupted run (a crash, a Ctrl-C, a machine that loses power mid-task) can
+be picked up where it stopped, instead of restarting from scratch:
+
+- **Checkpointing.** `coding_agent/session.py` writes the conversation state
+  -- task, current step, and the full message history -- to a JSON file,
+  `config.py:SESSION_FILE` (default `session.json`, resolved against the
+  working directory, gitignored). Each write is atomic (write to
+  `session.json.tmp`, `fsync`, then `os.replace`), so a crash mid-write can
+  never leave a truncated state behind: the previous complete checkpoint is
+  still in place.
+- **When it checkpoints.** After every assistant turn (the step is incomplete;
+  a resume re-runs that step -- on replay the trailing assistant tool-call
+  turn with no tool results is dropped, keeping the saved conversation valid
+  to send) and after a step's *last* tool result (the step is complete; a
+  resume continues at the next step). Nothing is checkpointed mid-step,
+  because a state where an assistant turn has some of its tool calls
+  answered and others not would be rejected by the proxy.
+- **Replaying at startup.** If `session.json` exists when `run_agent` starts,
+  the saved session is *replayed* -- the stored conversation becomes the
+  message history handed to the model, and the loop restarts at the saved
+  step -- so the process continues exactly where it stopped (a dim
+  `Resuming session: replayed N message(s), continuing at step K` line is
+  printed, and the resume is logged). A checkpoint whose *task differs* from
+  the current prompt, or a *corrupt* file, is discarded and the run starts
+  fresh.
+- **Cleanup.** A run that ends (final answer, the empty-turn reasoning
+  fallback, max steps, or an uncompactable conversation) *removes* the file,
+  so the next run starts fresh. A crash or `KeyboardInterrupt` leaves it in
+  place, which is precisely what makes the next start a resume.
+- The session file path is parameterisable: `run_agent(task, max_steps=None,
+  session_file=None)` defaults `session_file` to `config.py:SESSION_FILE`
+  (tests point it at a per-test temp file).
 
 ## Robustness
 
@@ -315,11 +351,12 @@ entry point that runs the agent on the hardcoded task.
 ```
 coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
-├── config.py        # OpenAI client, base URL, model (auto-discoverable), margins, log file (proxy settings)
+├── config.py        # OpenAI client, base URL, model (auto-discoverable), margins, log + session files (proxy settings)
 ├── logger.py        # append-only log.txt logging: everything, uncapped, exceptions + tracebacks
 ├── proxy.py         # discover the proxy's context window / reasoning support / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
 ├── compaction.py    # conversation compaction + strategy scoring (compact_conversation)
+├── session.py       # session resuming: atomic JSON checkpoints (save_session/load_session/clear_session)
 ├── agent.py         # the hand-rolled tool-calling loop (run_agent) + Rich console output
 └── tools/
     ├── __init__.py  # re-exports TOOLS / execute_tool / TOOL_FUNCTIONS

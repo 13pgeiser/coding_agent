@@ -15,11 +15,13 @@ from .config import (
     MODEL,
     OUTPUT_MARGIN,
     REASONING_EFFORT,
+    SESSION_FILE,
     SHELL_TIMEOUT,
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
 from .proxy import resolve_max_context, resolve_model, supports_reasoning
+from .session import clear_session, load_session, save_session
 from .tokenizer import count_tokens, tokens_in_messages
 from .tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
@@ -30,18 +32,22 @@ __all__ = [
     "MODEL",
     "OUTPUT_MARGIN",
     "REASONING_EFFORT",
+    "SESSION_FILE",
     "SHELL_TIMEOUT",
     "SYSTEM_PROMPT",
     "TOOLS",
     "TOOL_FUNCTIONS",
     "TOOL_OUTPUT_MAX_LINES",
+    "clear_session",
     "client",
     "count_tokens",
     "execute_tool",
+    "load_session",
     "main",
     "resolve_max_context",
     "resolve_model",
     "run_agent",
+    "save_session",
     "supports_reasoning",
     "tokens_in_messages",
 ]

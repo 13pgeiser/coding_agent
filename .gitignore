@@ -13,6 +13,9 @@ htmlcov/
 # Agent log (append-only, uncapped; see AGENTS.md / coding_agent/logger.py)
 log.txt
 
+# Session checkpoint (resuming; see AGENTS.md / coding_agent/session.py)
+session.json
+
 # OpenCode / editor
 .opencode/
 .idea/

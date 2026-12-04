@@ -40,13 +40,14 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 
-from . import logger, proxy
+from . import logger, proxy, session
 from .compaction import CompactionResult, compact_conversation
 from .config import (
     COMPACT_MARGIN,
     MAX_EMPTY_TURNS,
     MAX_STEPS,
     REASONING_EFFORT,
+    SESSION_FILE,
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
@@ -81,18 +82,36 @@ SYSTEM_PROMPT = (
 AssistantMessage = dict
 
 
-def run_agent(task: str, max_steps: int | None = None) -> None:
+def run_agent(
+    task: str,
+    max_steps: int | None = None,
+    session_file: str | None = None,
+) -> None:
     """Drive the agent on ``task``, returning when it stops requesting tools.
 
-    ``max_steps`` defaults to ``config.py:MAX_STEPS`` (500).
+    ``max_steps`` defaults to ``config.py:MAX_STEPS`` (500). ``session_file``
+    defaults to ``config.py:SESSION_FILE``.
+
+    **Session resuming.** After every assistant turn and every tool result the
+    conversation state (task, current step, full message history) is
+    checkpointed to ``session_file`` (see :mod:`coding_agent.session`). If the
+    process is interrupted before the run finishes, the file is left in place;
+    at the next start the saved conversation is *replayed* (it becomes the
+    message history handed back to the model) and the loop restarts at the
+    saved step. A finished run removes the file so the next run starts fresh.
+    A checkpoint whose task differs from ``task`` is discarded (the task
+    changed, so the saved history is not the one this run wants to continue).
 
     Everything the run does is appended to the log file (``config.py:LOG_FILE``)
     by :mod:`coding_agent.logger` -- discovery, every step, full reasoning and
     tool output (uncapped), compaction, and every stop reason. Any exception
-    that escapes the loop is logged with its full traceback, then re-raised.
+    that escapes the loop is logged with its full traceback, then re-raised
+    (the session file is left in place, so the interrupted run can be resumed).
     """
     if max_steps is None:
         max_steps = MAX_STEPS
+    if session_file is None:
+        session_file = SESSION_FILE
 
     logger.log(f"agent run started (cwd={os.getcwd()}, max_steps={max_steps})")
     logger.log(f"Task:\n{task}")
@@ -100,10 +119,57 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
     console = Console()
     console.rule("[b]Coding Agent[/b]", style="bold blue")
 
+    # Session resuming: if a previous run left a checkpoint behind, replay the
+    # saved conversation and continue at the saved step instead of restarting.
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": task},
     ]
+    start_step = 0
+    if os.path.exists(session_file):
+        state = session.load_session(session_file)
+        if state is None:
+            session.clear_session(session_file)
+            logger.log(f"session file {session_file} was corrupt; discarding it")
+            console.print(
+                f"[dim]Session file {session_file} is corrupt; starting fresh[/dim]"
+            )
+        elif state.get("task") != task:
+            session.clear_session(session_file)
+            logger.log(
+                f"session file {session_file} belongs to a different task; "
+                "discarding it and starting fresh"
+            )
+            console.print(
+                f"[dim]Session file {session_file} belongs to a different task; "
+                "starting fresh[/dim]"
+            )
+        else:
+            # Replay: the saved history becomes the conversation state.
+            saved = [cast(ChatCompletionMessageParam, m) for m in state["messages"]]
+            # A crash between an assistant tool-call turn and its first tool
+            # result leaves a trailing assistant message whose tool calls have
+            # no responses -- invalid to send. Drop it; the step is re-run.
+            if (
+                saved
+                and saved[-1].get("role") == "assistant"
+                and saved[-1].get("tool_calls")
+            ):
+                saved.pop()
+                logger.log(
+                    "session replay: dropped trailing incomplete assistant "
+                    "tool-call turn; its step will be re-run"
+                )
+            start_step = max(0, int(state.get("step", 0)))
+            messages = saved
+            console.print(
+                f"[dim]Resuming session[/dim] from [b]{session_file}[/b]: replayed "
+                f"{len(messages)} message(s), continuing at step {start_step + 1}"
+            )
+            logger.log(
+                f"session resumed: replayed {len(messages)} message(s) from "
+                f"{session_file}, continuing at step {start_step + 1}"
+            )
 
     try:
         # Discover which model to ask for once, up front. When ``config.py:MODEL``
@@ -134,7 +200,7 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
         # the reasoning it did produce as the answer.
         empty_turns = 0
 
-        for step in range(max_steps):
+        for step in range(start_step, max_steps):
             # Token size of the conversation at the start of this step; the
             # per-step context display adds on what the step appends (see
             # ``_context_used``).
@@ -169,6 +235,8 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                     "cannot be compacted to fit within the proxy's context window.",
                     justify="center",
                 )
+                session.clear_session(session_file)
+                logger.log(f"session stopped (uncompactable); removed {session_file}")
                 return
 
             message, reasoning, usage = _run_completion(
@@ -179,6 +247,12 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
             # (see ``_run_completion``); here we only append its turn (content +
             # any tool calls) to history.
             messages.append(cast(ChatCompletionMessageParam, message))
+
+            # Checkpoint the session: a crash now re-enters the loop at *this*
+            # step -- on replay the trailing (incomplete) assistant turn is
+            # dropped and the step is re-run (see the startup resume logic).
+            # The step completes when its last tool result is appended below.
+            session.save_session(session_file, task=task, step=step, messages=messages)
 
             if reasoning:
                 logger.log(f"step {step + 1} reasoning:\n{reasoning}")
@@ -195,6 +269,8 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                 if (message.get("content") or "").strip():
                     # A normal turn has content; that is the answer.
                     logger.log(f"step {step + 1} final answer:\n{message['content']}")
+                    session.clear_session(session_file)
+                    logger.log(f"session finished; removed {session_file}")
                     console.print()
                     console.print(
                         Panel(
@@ -227,6 +303,8 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                     f"step {step + 1}: {empty_turns} consecutive empty turns; "
                     "falling back to the reasoning produced so far as the answer"
                 )
+                session.clear_session(session_file)
+                logger.log(f"session finished; removed {session_file}")
                 console.print()
                 console.print(
                     Panel(
@@ -246,7 +324,7 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
             # This agent only supports function tools; a custom tool call
             # (type="custom") carries a ``custom`` payload rather than
             # ``function`` and is unsupported.
-            for tool_call in tool_calls:
+            for call_index, tool_call in enumerate(tool_calls):
                 # ``func_name`` is referenced by the (always-run) output print
                 # below, so default it before the branch that assigns the real
                 # name.
@@ -282,6 +360,18 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                     }
                 )
 
+                # Checkpoint when the step completes (its last tool result has
+                # been appended): a crash now resumes at the *next* step, with
+                # a conversation state that is valid to send. The state is not
+                # checkpointed mid-step -- that would leave the assistant turn
+                # with some of its tool calls unanswered, which the proxy would
+                # reject -- so a crash between tool calls re-runs the step from
+                # its assistant turn (see the checkpoint right after it).
+                if call_index == len(tool_calls) - 1:
+                    session.save_session(
+                        session_file, task=task, step=step + 1, messages=messages
+                    )
+
                 step_used = _context_used(sent_tokens, usage, messages)
                 _log_context(step + 1, step_used, max_context)
 
@@ -304,6 +394,8 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                 )
 
         logger.log("stopped: reached maximum steps")
+        session.clear_session(session_file)
+        logger.log(f"session stopped (max steps); removed {session_file}")
         console.print(
             "[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center"
         )

@@ -94,4 +94,14 @@ OUTPUT_MARGIN = 8192
 # -- and it is gitignored. See ``coding_agent/logger.py``.
 LOG_FILE = "log.txt"
 
+# File (relative to the working directory) where the agent checkpoints its
+# conversation state (task, current step, full message history) as JSON so an
+# interrupted run can be resumed on the next start: if the file exists at
+# startup, the saved conversation is replayed to the model and the loop
+# restarts at the saved step. Written atomically after every assistant turn
+# and tool result; removed when a run finishes so the next run starts fresh.
+# Gitignored -- it is a transient per-session checkpoint, not a deliverable.
+# See ``coding_agent/session.py``.
+SESSION_FILE = "session.json"
+
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
