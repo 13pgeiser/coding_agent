@@ -11,12 +11,12 @@ from . import run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-Robustness: can you verify that the output of the tools (all of them)
-will fit in the COMPACT_MARGIN? If not, a clear error message is
-certainly the best thing to do. Maybe it's better to have an
-OUTPUT_MARGIN separately for that (instead of re-using COMPACT_MARGIN).
-I let you decice what's best.
+I wondering if it's possible to auto discover the model name?
+in config.py, MODEL could be set to None for auto discovery or to
+a specific string to ask for a particular model.
+
 Update AGENTS.md and commit you're changes when you're done.
+
 """
 
 
