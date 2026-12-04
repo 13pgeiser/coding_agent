@@ -6,7 +6,7 @@ Holds the (hardcoded) default task so that the package console script,
 
 import os
 
-from . import run_agent
+from . import logger, run_agent
 
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
@@ -20,9 +20,23 @@ Update AGENTS.md and commit your changes when you're done.
 
 
 def main() -> None:
+    # Make sure any exception that escapes the whole run (a crash the loop
+    # cannot catch) is appended to the log with its full traceback before the
+    # interpreter exits.
+    logger.install_excepthook()
+    logger.setup_logging()
+    logger.log(f"session starting (cwd={os.getcwd()})")
+
     prompt = DEFAULT_PROMPT + f"\nThe working directory is {os.getcwd()}\n"
     prompt += "\nRead AGENTS.md if it exists."
-    run_agent(prompt)
+    logger.log(f"Prompt:\n{prompt}")
+
+    try:
+        run_agent(prompt)
+    except KeyboardInterrupt:
+        logger.log("session aborted by the user (KeyboardInterrupt)")
+        raise
+    logger.log("session finished")
 
 
 if __name__ == "__main__":

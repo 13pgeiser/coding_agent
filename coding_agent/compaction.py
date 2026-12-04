@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 
 from openai.types.chat import ChatCompletionMessageParam
 
-from . import config, proxy
+from . import config, logger, proxy
 from .config import COMPACT_MARGIN
 from .tokenizer import count_tokens, tokens_in_messages
 
@@ -240,7 +240,12 @@ def choose_strategy(
     ]
     # Highest score wins; ties keep the more faithful (summarize) option because
     # it was listed first.
-    return max(strategies, key=lambda item: item[1])[0]
+    chosen = max(strategies, key=lambda item: item[1])[0]
+    logger.log(
+        f"compaction scoring: {[(name, score) for name, score in strategies]} "
+        f"(supported={supported}, max_context={max_context}); choosing {chosen!r}"
+    )
+    return chosen
 
 
 def compact_conversation(
@@ -261,6 +266,10 @@ def compact_conversation(
     """
     original_tokens = _token_count(messages)
     original_count = len(messages)
+    logger.log(
+        f"compacting: {original_tokens:,} tokens / {original_count} message(s) "
+        f"(budget={budget:,}, max_context={max_context:,})"
+    )
 
     strategy = choose_strategy(
         messages, budget=budget, max_context=max_context, supported=supported
@@ -288,4 +297,8 @@ def compact_conversation(
         raise RuntimeError("compaction did not reduce the conversation")
 
     messages[:] = result.messages
+    logger.log(
+        f"compaction done ({strategy}): dropped {result.dropped_tokens:,} tokens, "
+        f"kept {result.kept_count} message(s)"
+    )
     return result

@@ -74,6 +74,7 @@ tests/
 ├── test_agent.py       # the tool-calling loop (stubbed client)
 ├── test_config_cli.py  # proxy config + CLI prompt assembly
 ├── test_impl.py        # each tool implementation + shared helpers
+├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
 └── test_tools.py       # execute_tool dispatch + tool schema shapes
 ```
 
@@ -143,6 +144,49 @@ model's *reasoning* never blur together:
 Console markup (`[b]`, `[dim]`, etc.) and Rich panels are produced directly;
 pytest's `capsys` capture strips the markup tags, so tests assert on the plain
 text Rich renders rather than the markup.
+
+## Logging
+
+Everything going on is appended to `log.txt` (`config.py:LOG_FILE`, resolved
+against the working directory). The log is gitignored, append-only, and
+**uncapped and unrotated**: unlike the console -- which line-caps tool output --
+the log records the model's *full* reasoning, the tool call arguments, and the
+*full* tool results for every step, so a whole session can be replayed line by
+line in a later debugging session.
+
+`coding_agent/logger.py` builds on the standard library `logging` module (one
+append-mode `FileHandler` on a process-level logger) and exposes
+`setup_logging` / `get_logger` / `log` / `log_exception` / `install_excepthook`.
+Every entry is timestamped and prefixed with its level.
+
+What is logged:
+
+- session start (working directory + full prompt) and session end/abort;
+- proxy discovery (exposed models, resolved model, context window, reasoning
+  support);
+- every completion request (model, message count, `stream_options` state) and
+  what the proxy reported back (usage, finish reason, `stream_options`
+  fallback);
+- the model's full reasoning and full content for every step (no cap);
+- every tool call (name + full arguments) and its full result (no cap),
+  including tool errors and output discarded for exceeding `OUTPUT_MARGIN`;
+- per-step context usage;
+- every compaction decision (strategy scores, outcome) and every stop/abort
+  reason (max steps, uncompactable conversation, compaction failure).
+
+Exceptions and crashes are appended too, with their full tracebacks, to help
+future improvements and debugging sessions:
+
+- any exception a tool raises is logged (with its traceback) before it is
+  normalised to the usual `Error executing {name}: ...` message;
+- a failed compaction is logged with its traceback before the loop warns and
+  continues;
+- an exception that escapes `run_agent` is logged with its traceback and then
+  re-raised, so the process still exits non-zero;
+- `cli.py` installs a wrapper around `sys.excepthook`, so any *unhandled*
+  exception at the top level (a crash the loop could not catch) -- and a
+  Ctrl-C (`KeyboardInterrupt`) -- is appended to the log before the
+  interpreter prints it and exits.
 
 ## Robustness
 
@@ -271,7 +315,8 @@ entry point that runs the agent on the hardcoded task.
 ```
 coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
-├── config.py        # OpenAI client, base URL, model (auto-discoverable), compaction + tool-output margins (proxy settings)
+├── config.py        # OpenAI client, base URL, model (auto-discoverable), margins, log file (proxy settings)
+├── logger.py        # append-only log.txt logging: everything, uncapped, exceptions + tracebacks
 ├── proxy.py         # discover the proxy's context window / reasoning support / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
 ├── compaction.py    # conversation compaction + strategy scoring (compact_conversation)

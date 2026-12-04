@@ -19,6 +19,7 @@ configured model when the proxy exposes it, or the first exposed model when
 ``config.py:MODEL`` is ``None`` (auto-discovery).
 """
 
+from . import logger
 from .config import MODEL, client
 
 __all__ = ["resolve_max_context", "resolve_model", "supports_reasoning"]
@@ -26,7 +27,9 @@ __all__ = ["resolve_max_context", "resolve_model", "supports_reasoning"]
 
 def _list_models() -> list:
     """Return the models the proxy currently exposes."""
-    return list(client.models.list().data)
+    models = list(client.models.list().data)
+    logger.log(f"proxy exposed models: {[m.id for m in models]}")
+    return models
 
 
 def _select_model(models: list, target: str | None):
@@ -40,6 +43,7 @@ def _select_model(models: list, target: str | None):
     """
     if not models:
         raise RuntimeError("the proxy exposed no models; cannot resolve context window")
+    logger.log(f"selecting model (target={target!r})")
 
     if target is None:
         return models[0]
@@ -95,7 +99,9 @@ def resolve_max_context(model: str | None = None) -> int:
     be set in ``config.py:MODEL``.
     """
     target = model if model is not None else MODEL
-    return _context_window_for(_select_model(_list_models(), target))
+    window = _context_window_for(_select_model(_list_models(), target))
+    logger.log(f"resolved context window: {window} tokens")
+    return window
 
 
 def resolve_model(model: str | None = None) -> str:
@@ -110,7 +116,9 @@ def resolve_model(model: str | None = None) -> str:
 
     Raises ``RuntimeError`` when the proxy exposes no models.
     """
-    return _select_model(_list_models(), model if model is not None else MODEL).id
+    name = _select_model(_list_models(), model if model is not None else MODEL).id
+    logger.log(f"resolved model name: {name!r}")
+    return name
 
 
 def _reasoning_supported(model) -> bool:
@@ -142,4 +150,6 @@ def supports_reasoning(model: str | None = None) -> bool:
     proxy's model list.
     """
     target = model if model is not None else MODEL
-    return _reasoning_supported(_select_model(_list_models(), target))
+    supported = _reasoning_supported(_select_model(_list_models(), target))
+    logger.log(f"reasoning supported: {supported}")
+    return supported

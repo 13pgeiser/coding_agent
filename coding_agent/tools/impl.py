@@ -16,6 +16,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
+from .. import logger
 from ..config import OUTPUT_MARGIN, SHELL_TIMEOUT
 from ..tokenizer import count_tokens
 
@@ -367,13 +368,20 @@ def execute_tool(name: str, args: dict[str, Any]) -> str:
     no tool can hand back an output larger than ``config.py:OUTPUT_MARGIN``
     tokens.
     """
+    logger.log(f"tool call: {name}({args!r})")
+    handler = TOOL_FUNCTIONS.get(name)
     try:
-        handler = TOOL_FUNCTIONS.get(name)
         if handler is None:
-            return f"Unknown tool: {name}"
+            result = f"Unknown tool: {name}"
+            logger.log(f"tool result: {name} ->\n{result}")
+            return result
         result = handler(args)
     except Exception as e:  # noqa: BLE001 - surfaced to the model as tool output
+        # Log the failure with its full traceback for later debugging sessions;
+        # the model still gets the usual short error message.
+        logger.log_exception(f"tool {name} raised: {e!s}")
         return f"Error executing {name}: {e!s}"
+    logger.log(f"tool result: {name} ->\n{result}")
     return _bound_output(name, result)
 
 
@@ -389,6 +397,10 @@ def _bound_output(name: str, result: str) -> str:
     tokens = count_tokens(result)
     if tokens <= OUTPUT_MARGIN:
         return result
+    logger.log(
+        f"tool {name} output was {tokens} tokens, exceeding the {OUTPUT_MARGIN}-"
+        "token OUTPUT_MARGIN budget; the result was replaced with an error"
+    )
     return (
         f"Error executing {name}: output was {tokens} tokens, exceeding the "
         f"{OUTPUT_MARGIN}-token OUTPUT_MARGIN budget, so it was discarded to "

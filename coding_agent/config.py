@@ -85,4 +85,13 @@ COMPACT_MARGIN = 32768
 # result stays a small fraction of a typical context window.
 OUTPUT_MARGIN = 8192
 
+# File (relative to the working directory) that every log entry is appended
+# to: session start, proxy discovery, every completion, full model reasoning
+# and content, every tool call (name + full arguments) and its full result,
+# per-step context usage, compaction decisions, and every exception / crash
+# (with its full traceback). The log is append-only, uncapped and unrotated --
+# nothing is ever truncated in it (unlike the console, which line-caps output)
+# -- and it is gitignored. See ``coding_agent/logger.py``.
+LOG_FILE = "log.txt"
+
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)

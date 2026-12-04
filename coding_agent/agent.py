@@ -29,6 +29,7 @@ printed to the console is line-capped (see ``config.py:TOOL_OUTPUT_MAX_LINES``).
 """
 
 import json
+import os
 from typing import cast
 
 from openai import APIError
@@ -39,7 +40,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 
-from . import proxy
+from . import logger, proxy
 from .compaction import CompactionResult, compact_conversation
 from .config import (
     COMPACT_MARGIN,
@@ -84,9 +85,17 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
     """Drive the agent on ``task``, returning when it stops requesting tools.
 
     ``max_steps`` defaults to ``config.py:MAX_STEPS`` (500).
+
+    Everything the run does is appended to the log file (``config.py:LOG_FILE``)
+    by :mod:`coding_agent.logger` -- discovery, every step, full reasoning and
+    tool output (uncapped), compaction, and every stop reason. Any exception
+    that escapes the loop is logged with its full traceback, then re-raised.
     """
     if max_steps is None:
         max_steps = MAX_STEPS
+
+    logger.log(f"agent run started (cwd={os.getcwd()}, max_steps={max_steps})")
+    logger.log(f"Task:\n{task}")
 
     console = Console()
     console.rule("[b]Coding Agent[/b]", style="bold blue")
@@ -96,76 +105,132 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
         {"role": "user", "content": task},
     ]
 
-    # Discover which model to ask for once, up front. When ``config.py:MODEL``
-    # is unset (the default) the proxy's first exposed model is used -- see
-    # ``coding_agent.proxy.resolve_model`` -- so the loop works against whatever
-    # proxy is running at ``base_url`` without a hardcoded name.
-    model = proxy.resolve_model()
-    console.print(f"[dim]Proxy[/dim] model: [b]{model}[/b]")
+    try:
+        # Discover which model to ask for once, up front. When ``config.py:MODEL``
+        # is unset (the default) the proxy's first exposed model is used -- see
+        # ``coding_agent.proxy.resolve_model`` -- so the loop works against whatever
+        # proxy is running at ``base_url`` without a hardcoded name.
+        model = proxy.resolve_model()
+        console.print(f"[dim]Proxy[/dim] model: [b]{model}[/b]")
+        logger.log(f"resolved model: {model}")
 
-    # Discover the proxy's context window (in tokens) once, up front, so the
-    # loop knows the model's budget without hard-coding it in config.py:MODEL.
-    max_context = proxy.resolve_max_context(model)
-    console.print(f"[dim]Proxy[/dim] context window: [b]{max_context} tokens[/b]")
+        # Discover the proxy's context window (in tokens) once, up front, so the
+        # loop knows the model's budget without hard-coding it in config.py:MODEL.
+        max_context = proxy.resolve_max_context(model)
+        console.print(f"[dim]Proxy[/dim] context window: [b]{max_context} tokens[/b]")
+        logger.log(f"proxy context window: {max_context} tokens")
 
-    # Only send ``reasoning_effort`` when the model reports that it supports
-    # reasoning; sending it to a non-reasoning model is unsupported.
-    reasoning_effort = REASONING_EFFORT if proxy.supports_reasoning(model) else None
-    if reasoning_effort:
-        console.print(f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]")
-
-    # Count consecutive empty turns (reasoning with no content) so the loop can
-    # give up retrying after ``MAX_EMPTY_TURNS`` and fall back to showing the
-    # reasoning it did produce as the answer.
-    empty_turns = 0
-
-    for step in range(max_steps):
-        # Token size of the conversation at the start of this step; the per-step
-        # context display adds on what the step appends (see ``_context_used``).
-        sent_tokens = tokens_in_messages(messages)
-
-        # Before requesting the next step, make sure the conversation still fits
-        # within the proxy's context budget. Once the budget is spent, compact
-        # (compressing the older turns) so the model can keep the task going
-        # without overflowing the context window.
-        _maybe_compact(console, messages, max_context, model=model)
-
-        # Compaction can only drop the *older* turns -- the most recent turn is
-        # protected -- so if a single recent turn (e.g. a very large tool
-        # result) already exceeds the compaction budget, trimming keeps it and
-        # the payload still overflows. The conversation therefore cannot be
-        # compacted to fit, so stop here rather than sending a request the
-        # proxy would reject for exceeding its context window.
-        if sent_tokens > max_context - COMPACT_MARGIN:
+        # Only send ``reasoning_effort`` when the model reports that it supports
+        # reasoning; sending it to a non-reasoning model is unsupported.
+        reasoning_effort = REASONING_EFFORT if proxy.supports_reasoning(model) else None
+        if reasoning_effort:
             console.print(
-                f"[yellow]Stopped[/yellow]: The most recent turn is larger than "
-                f"the compaction budget ({sent_tokens:,} / "
-                f"{max_context - COMPACT_MARGIN:,} tokens); the conversation "
-                "cannot be compacted to fit within the proxy's context window.",
-                justify="center",
+                f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]"
             )
-            return
+            logger.log(f"reasoning effort: {reasoning_effort}")
 
-        message, reasoning, usage = _run_completion(
-            console, messages, reasoning_effort, model
-        )
+        # Count consecutive empty turns (reasoning with no content) so the loop
+        # can give up retrying after ``MAX_EMPTY_TURNS`` and fall back to showing
+        # the reasoning it did produce as the answer.
+        empty_turns = 0
 
-        # The model's reasoning was already shown live as it was streamed in
-        # (see ``_run_completion``); here we only append its turn (content +
-        # any tool calls) to history.
-        messages.append(cast(ChatCompletionMessageParam, message))
+        for step in range(max_steps):
+            # Token size of the conversation at the start of this step; the
+            # per-step context display adds on what the step appends (see
+            # ``_context_used``).
+            sent_tokens = tokens_in_messages(messages)
+            logger.log(
+                f"step {step + 1}: requesting completion "
+                f"({sent_tokens:,} tokens of conversation sent)"
+            )
 
-        tool_calls = message.get("tool_calls") or []
+            # Before requesting the next step, make sure the conversation still
+            # fits within the proxy's context budget. Once the budget is spent,
+            # compact (compressing the older turns) so the model can keep the
+            # task going without overflowing the context window.
+            _maybe_compact(console, messages, max_context, model=model)
 
-        # If the model didn't call a tool, it's finished and replying to the user
-        if not tool_calls:
-            used = _context_used(sent_tokens, usage, messages)
-            if (message.get("content") or "").strip():
-                # A normal turn has content; that is the answer.
+            # Compaction can only drop the *older* turns -- the most recent turn
+            # is protected -- so if a single recent turn (e.g. a very large tool
+            # result) already exceeds the compaction budget, trimming keeps it
+            # and the payload still overflows. The conversation therefore cannot
+            # be compacted to fit, so stop here rather than sending a request
+            # the proxy would reject for exceeding its context window.
+            if sent_tokens > max_context - COMPACT_MARGIN:
+                logger.log(
+                    f"stopped: most recent turn is larger than the compaction "
+                    f"budget ({sent_tokens:,} / {max_context - COMPACT_MARGIN:,} "
+                    "tokens); the conversation cannot be compacted to fit"
+                )
+                console.print(
+                    f"[yellow]Stopped[/yellow]: The most recent turn is larger than "
+                    f"the compaction budget ({sent_tokens:,} / "
+                    f"{max_context - COMPACT_MARGIN:,} tokens); the conversation "
+                    "cannot be compacted to fit within the proxy's context window.",
+                    justify="center",
+                )
+                return
+
+            message, reasoning, usage = _run_completion(
+                console, messages, reasoning_effort, model
+            )
+
+            # The model's reasoning was already shown live as it was streamed in
+            # (see ``_run_completion``); here we only append its turn (content +
+            # any tool calls) to history.
+            messages.append(cast(ChatCompletionMessageParam, message))
+
+            if reasoning:
+                logger.log(f"step {step + 1} reasoning:\n{reasoning}")
+            if message.get("content"):
+                logger.log(f"step {step + 1} content:\n{message['content']}")
+
+            tool_calls = message.get("tool_calls") or []
+
+            # If the model didn't call a tool, it's finished and replying to the
+            # user
+            if not tool_calls:
+                used = _context_used(sent_tokens, usage, messages)
+                _log_context(step + 1, used, max_context)
+                if (message.get("content") or "").strip():
+                    # A normal turn has content; that is the answer.
+                    logger.log(f"step {step + 1} final answer:\n{message['content']}")
+                    console.print()
+                    console.print(
+                        Panel(
+                            message.get("content") or "",
+                            title="[b]Answer[/b]",
+                            title_align="left",
+                            subtitle=_context_subtitle(step + 1, used, max_context),
+                            subtitle_align="left",
+                            style="bold green",
+                        )
+                    )
+                    return
+                # An empty turn (reasoning with no content -- e.g. the proxy
+                # streams reasoning then finishes with empty content, dropping
+                # the final content chunk) is not a genuine answer. Ask once more
+                # for the same turn (the retry recovers a dropped final chunk);
+                # if the proxy keeps producing empty turns, give up after
+                # ``MAX_EMPTY_TURNS`` and fall back to showing the reasoning it
+                # did produce as the answer.
+                empty_turns += 1
+                if empty_turns <= MAX_EMPTY_TURNS:
+                    # A retried empty turn shows no panel, so the context report
+                    # is printed on its own line here.
+                    logger.log(
+                        f"step {step + 1}: empty turn (reasoning only); retrying"
+                    )
+                    _print_context(console, step + 1, used, max_context)
+                    continue
+                logger.log(
+                    f"step {step + 1}: {empty_turns} consecutive empty turns; "
+                    "falling back to the reasoning produced so far as the answer"
+                )
                 console.print()
                 console.print(
                     Panel(
-                        message.get("content") or "",
+                        reasoning or "",
                         title="[b]Answer[/b]",
                         title_align="left",
                         subtitle=_context_subtitle(step + 1, used, max_context),
@@ -174,83 +239,79 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                     )
                 )
                 return
-            # An empty turn (reasoning with no content -- e.g. the proxy streams
-            # reasoning then finishes with empty content, dropping the final
-            # content chunk) is not a genuine answer. Ask once more for the same
-            # turn (the retry recovers a dropped final chunk); if the proxy keeps
-            # producing empty turns, give up after ``MAX_EMPTY_TURNS`` and fall
-            # back to showing the reasoning it did produce as the answer.
-            empty_turns += 1
-            if empty_turns <= MAX_EMPTY_TURNS:
-                # A retried empty turn shows no panel, so the context report is
-                # printed on its own line here.
-                _print_context(console, step + 1, used, max_context)
-                continue
-            console.print()
-            console.print(
-                Panel(
-                    reasoning or "",
-                    title="[b]Answer[/b]",
-                    title_align="left",
-                    subtitle=_context_subtitle(step + 1, used, max_context),
-                    subtitle_align="left",
-                    style="bold green",
+
+            empty_turns = 0
+
+            # Execute every tool the model requested.
+            # This agent only supports function tools; a custom tool call
+            # (type="custom") carries a ``custom`` payload rather than
+            # ``function`` and is unsupported.
+            for tool_call in tool_calls:
+                # ``func_name`` is referenced by the (always-run) output print
+                # below, so default it before the branch that assigns the real
+                # name.
+                func_name = tool_call.get("function", {}).get("name", "unknown")
+                if tool_call.get("type") != "function" or not tool_call.get("function"):
+                    result = "Unknown tool: only function tools are supported"
+                    logger.log(
+                        f"step {step + 1}: unsupported tool call ignored: "
+                        f"{json.dumps(tool_call, default=str)}"
+                    )
+                else:
+                    func_name = tool_call["function"]["name"]
+                    func_args = json.loads(tool_call["function"]["arguments"] or "{}")
+                    logger.log(
+                        f"step {step + 1} tool call: {func_name} "
+                        f"args={json.dumps(func_args, default=str)}"
+                    )
+                    console.print(
+                        f"[dim]Step {step + 1}[/dim] "
+                        f"Calling [cyan]{func_name}[/cyan]"
+                        f"[yellow]({escape(str(func_args))})[/yellow]"
+                    )
+                    result = execute_tool(func_name, func_args)
+
+                # Feed the tool output back into the conversation history first,
+                # so the per-step context figure in the panel footer reflects the
+                # conversation as it stands now (this step's additions included).
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call["id"],
+                        "content": result,
+                    }
                 )
-            )
-            return
 
-        empty_turns = 0
+                step_used = _context_used(sent_tokens, usage, messages)
+                _log_context(step + 1, step_used, max_context)
 
-        # Execute every tool the model requested.
-        # This agent only supports function tools; a custom tool call (type="custom")
-        # carries a ``custom`` payload rather than ``function`` and is unsupported.
-        for tool_call in tool_calls:
-            # ``func_name`` is referenced by the (always-run) output print below,
-            # so default it before the branch that assigns the real name.
-            func_name = tool_call.get("function", {}).get("name", "unknown")
-            if tool_call.get("type") != "function" or not tool_call.get("function"):
-                result = "Unknown tool: only function tools are supported"
-            else:
-                func_name = tool_call["function"]["name"]
-                func_args = json.loads(tool_call["function"]["arguments"] or "{}")
+                # Cap only what is printed to the console; the full output is
+                # already stored in ``result`` (and fully logged). The per-step
+                # context usage sits in the panel footer, so the operator always
+                # sees how close the loop is to the proxy's limit (and to
+                # compaction) right where the output is shown.
                 console.print(
-                    f"[dim]Step {step + 1}[/dim] "
-                    f"Calling [cyan]{func_name}[/cyan]"
-                    f"[yellow]({escape(str(func_args))})[/yellow]"
+                    Panel(
+                        _style_tool_output(
+                            _truncate_lines(result, TOOL_OUTPUT_MAX_LINES)
+                        ),
+                        title=f"[b]Step {step + 1}[/b] · [cyan]{func_name}[/cyan] output",
+                        title_align="left",
+                        subtitle=_context_subtitle(step + 1, step_used, max_context),
+                        subtitle_align="left",
+                        style="default",
+                    )
                 )
-                result = execute_tool(func_name, func_args)
 
-            # Feed the tool output back into the conversation history first, so
-            # the per-step context figure in the panel footer reflects the
-            # conversation as it stands now (this step's additions included).
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call["id"],
-                    "content": result,
-                }
-            )
-
-            # Cap only what is printed to the console; the full output is already
-            # stored in ``result``. The per-step context usage sits in the panel
-            # footer, so the operator always sees how close the loop is to the
-            # proxy's limit (and to compaction) right where the output is shown.
-            console.print(
-                Panel(
-                    _style_tool_output(_truncate_lines(result, TOOL_OUTPUT_MAX_LINES)),
-                    title=f"[b]Step {step + 1}[/b] · [cyan]{func_name}[/cyan] output",
-                    title_align="left",
-                    subtitle=_context_subtitle(
-                        step + 1,
-                        _context_used(sent_tokens, usage, messages),
-                        max_context,
-                    ),
-                    subtitle_align="left",
-                    style="default",
-                )
-            )
-
-    console.print("[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center")
+        logger.log("stopped: reached maximum steps")
+        console.print(
+            "[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center"
+        )
+    except Exception:
+        # Append the crash (with its full traceback) to the log, then re-raise
+        # so the process still exits non-zero / the caller still sees it.
+        logger.log_exception(f"agent run crashed on task: {task!r}")
+        raise
 
 
 def _context_used(
@@ -289,6 +350,14 @@ def _print_context(console: Console, step_no: int, used: int, max_context: int) 
     console.print(_context_subtitle(step_no, used, max_context))
 
 
+def _log_context(step_no: int, used: int, max_context: int) -> None:
+    """Append the per-step context usage to the log: used / max tokens (pct)."""
+    logger.log(
+        f"step {step_no} context: {used:,} / {max_context:,} tokens "
+        f"({100.0 * used / max_context:.1f}%)"
+    )
+
+
 def _maybe_compact(
     console: Console,
     messages: list[ChatCompletionMessageParam],
@@ -310,11 +379,16 @@ def _maybe_compact(
         budget = max_context - COMPACT_MARGIN
 
     # Free to run: still within the safety budget.
-    if tokens_in_messages(messages) <= budget:
+    used = tokens_in_messages(messages)
+    if used <= budget:
         return None
+    logger.log(
+        f"context budget exceeded ({used:,} tokens > {budget:,} budget); compacting"
+    )
 
     # Not enough turns to compact (system prompt + task only).
     if len(messages) <= 2:
+        logger.log("stopped: context budget exhausted with no conversation to compact")
         console.print(
             "[yellow]Stopped[/yellow]: Context budget exhausted with no "
             "conversation to compact.",
@@ -336,9 +410,15 @@ def _maybe_compact(
         )
     except RuntimeError as e:
         # A failed compaction is non-fatal: warn the model rather than abort.
+        # The failure (with its traceback) is logged for later debugging.
+        logger.log_exception(f"compaction failed: {e!s}")
         console.print(f"[yellow]Compaction warning[/yellow]: {e}", style="yellow")
         return None
 
+    logger.log(
+        f"compacted ({result.strategy}): {result.reason} "
+        f"({result.dropped_tokens} tokens dropped -> {result.kept_count} message(s))"
+    )
     console.print(
         f"[dim]Proxy[/dim] compacted ({result.strategy}): {result.reason} "
         f"({result.dropped_tokens} tokens -> {result.kept_count} message(s))",
@@ -389,6 +469,12 @@ def _run_completion(
         # than only our local tiktoken estimate.
         create_kwargs["stream_options"] = {"include_usage": True}
 
+    logger.log(
+        f"completion request: model={model!r} messages={len(messages)} "
+        f"reasoning_effort={reasoning_effort!r} "
+        f"stream_options={'on' if _STREAM_USAGE_ENABLED else 'off'}"
+    )
+
     try:
         stream = client.chat.completions.create(**create_kwargs)
     except APIError as e:
@@ -396,6 +482,10 @@ def _run_completion(
         # since they will keep rejecting it -- and fall back to local counting.
         if _STREAM_USAGE_ENABLED and "stream_options" in str(e).lower():
             _STREAM_USAGE_ENABLED = False
+            logger.log(
+                f"proxy rejected stream_options ({e!s}); retrying without it and "
+                "falling back to local token counting for every later step"
+            )
             console.print(
                 "[dim]Proxy[/dim] does not support stream_options; falling back "
                 "to local token counting",
@@ -404,6 +494,7 @@ def _run_completion(
             create_kwargs.pop("stream_options", None)
             stream = client.chat.completions.create(**create_kwargs)
         else:
+            logger.log_exception(f"completion request failed: {e!s}")
             raise
 
     content_parts: list[str] = []
@@ -453,6 +544,15 @@ def _run_completion(
                         entry["name"] += fn.name
                     if getattr(fn, "arguments", None):
                         entry["arguments"] += fn.arguments
+
+    if usage is not None:
+        logger.log(
+            f"proxy reported usage: prompt_tokens="
+            f"{getattr(usage, 'prompt_tokens', None)} completion_tokens="
+            f"{getattr(usage, 'completion_tokens', None)} total_tokens="
+            f"{getattr(usage, 'total_tokens', None)}"
+        )
+    logger.log(f"completion finished: finish_reason={finish_reason!r}")
 
     if reasoning_parts:
         console.print()  # newline after the live reasoning stream

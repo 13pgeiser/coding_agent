@@ -10,6 +10,9 @@ venv/
 .coverage
 htmlcov/
 
+# Agent log (append-only, uncapped; see AGENTS.md / coding_agent/logger.py)
+log.txt
+
 # OpenCode / editor
 .opencode/
 .idea/
