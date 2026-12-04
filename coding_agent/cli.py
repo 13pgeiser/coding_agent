@@ -10,12 +10,9 @@ from . import run_agent
 
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
-DEFAULT_PROMPT = """Increase the test coverage.
-If you need a dependency (like pytest) put it in requirements-dev.txt.
-Verify if test_tool.py can be integrated in the whole test suite too.
-Find a good location for the test code (test folder inside coding_agent
-package?).
-Update AGENTS.md and commit when you're done.
+DEFAULT_PROMPT = """Please verify that both ruff and ty are applied to
+all files in the repository. I would expect to have a single
+pyproject.toml file. Fix warnings if needed. Commit when you're done.
 """
 
 
