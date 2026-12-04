@@ -5,15 +5,26 @@ Local LLM-driven coding agent built as a hand-rolled OpenAI tool-calling loop.
 ## Run
 
 ```bash
-make run       # bootstrap the venv (if needed), install requirements, run main.py
-make lint      # lint/format-check with ruff (dev-only; see requirements-dev.txt)
-make mrproper  # remove the venv and all generated/build artifacts
+make          # bootstrap the venv (if needed), install requirements, run main.py
+make run      # same as `make`
+make lint     # lint/format-check with ruff (dev-only; see requirements-dev.txt)
+make ty       # type-check with ty (dev-only; see requirements-dev.txt)
+make check    # lint + format-check + type-check (make lint && make ty)
+make mrproper # remove the venv and all generated/build artifacts
 ```
+
+The venv (`./venv`) is the build sentinel: it is created and **all** requirements
+(runtime via `requirements.txt` plus dev tooling via `requirements-dev.txt`, i.e.
+ruff and ty) are installed exactly once, the first time any `make` target runs
+(or after `make mrproper`). Every subsequent invocation reuses the existing venv
+and never reinstalls anything.
 
 Manual setup (same effect as `make run`):
 
 ```bash
-python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
+python3 -m venv venv && \
+  ./venv/bin/pip install -r requirements.txt && \
+  ./venv/bin/pip install -r requirements-dev.txt
 ./venv/bin/python main.py
 ```
 
@@ -21,14 +32,20 @@ Requirements are pinned in `requirements.txt` (`openai==3.60.0`).
 
 ## Linting / formatting
 
-Ruff is configured in `pyproject.toml` and kept as a **dev-only** dependency in
-`requirements-dev.txt` (`ruff==0.17.6`), since it is not needed to run the agent.
-Install it (after the venv exists) and run the checks with:
+Ruff (lint/format) and ty (type checker) are dev-only tools, configured in
+`pyproject.toml` / installed from `requirements-dev.txt` (`ruff==0.17.6`,
+`ty==1.1.0`), since neither is needed to run the agent. Run the checks with:
 
 ```bash
-./venv/bin/pip install -r requirements-dev.txt   # or: make lint
+make check   # or make lint && make ty
 ./venv/bin/ruff check . && ./venv/bin/ruff format --check .
+./venv/bin/ty check --python ./venv
 ```
+
+`ty check` is pointed at the venv with `--python` so the third-party `openai`
+imports resolve. The messages and tools passed to the OpenAI SDK are typed with
+the SDK's own TypedDicts (`ChatCompletionMessageParam`,
+`ChatCompletionFunctionToolParam`), which is what lets `ty` validate them.
 
 ## Prerequisites (the thing that breaks)
 

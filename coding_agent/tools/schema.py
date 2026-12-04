@@ -5,7 +5,12 @@ schemas declarative and separate from their implementations makes it easy to
 review what the agent can do without wading through the imperative code.
 """
 
-TOOLS = [
+from openai.types.chat import ChatCompletionFunctionToolParam
+
+# Every entry is a function-calling ``ChatCompletionFunctionToolParam``. Annotating
+# the list lets the type checker validate each schema against the OpenAI SDK's
+# expected shape (see `make lint` / `ty check`).
+TOOLS: list[ChatCompletionFunctionToolParam] = [
     {
         "type": "function",
         "function": {

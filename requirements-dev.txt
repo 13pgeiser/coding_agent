@@ -3,6 +3,9 @@
 # These are NOT required to run the agent (`requirements.txt` covers the
 # runtime). They only add tooling for the project's quality checks.
 #
-# Install with:  ./venv/bin/pip install -r requirements-dev.txt
-# Use with:      ./venv/bin/ruff check .   (or: make lint)
+# Install with:  make           (builds the venv and installs these on first run)
+#                or: ./venv/bin/pip install -r requirements-dev.txt
+# Use with:      ./venv/bin/ruff check .   (or: make lint / make check)
+#                ./venv/bin/ty check        (or: make ty / make check)
 ruff==0.17.6
+ty==1.1.0
