@@ -249,10 +249,10 @@ def test_empty_turn_recovery_on_retry(capsys, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Per-step context display
+# Per-step context display (panel footer)
 # --------------------------------------------------------------------------- #
 def test_context_line_uses_proxy_usage(capsys, monkeypatch):
-    """The per-step context line shows the proxy-reported usage (prompt tokens)."""
+    """The per-step context footer shows the proxy-reported usage (prompt tokens)."""
     exec_mock = MagicMock(return_value="ok")
     usage = SimpleNamespace(prompt_tokens=1234, completion_tokens=1, total_tokens=1235)
     message = _message(tool_calls=[_tool_call("c1", "run_shell")])
@@ -271,7 +271,7 @@ def test_context_line_uses_proxy_usage(capsys, monkeypatch):
 
 
 def test_context_line_falls_back_to_local_counting(capsys, monkeypatch):
-    """With no proxy-reported usage, the per-step line uses the local count."""
+    """With no proxy-reported usage, the per-step footer uses the local count."""
     exec_mock = MagicMock(return_value="ok")
     message = _message(tool_calls=[_tool_call("c1", "run_shell")])
     _install_completion(monkeypatch, [(message, ""), (_message(tool_calls=[]), "")])
@@ -293,6 +293,31 @@ def test_context_line_printed_on_final_answer_step(capsys, monkeypatch):
     run_agent("task")
     out = capsys.readouterr().out
     assert "777 / 262,144 tokens" in out
+
+
+def test_context_line_is_panel_footer(capsys, monkeypatch):
+    """The per-step context usage is shown inside the box, in the panel footer.
+
+    The usage line sits on the panel's bottom border (the ``╰`` line, to the
+    left), not on a separate line after the box.
+    """
+    exec_mock = MagicMock(return_value="ok")
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    _install_completion(monkeypatch, [(message, ""), (_message(tool_calls=[]), "")])
+    monkeypatch.setattr(
+        agent, "tokens_in_messages", lambda messages, encoding_name=None: 500
+    )
+    with patch.object(agent, "execute_tool", exec_mock):
+        run_agent("task")
+    out = capsys.readouterr().out
+    footer_lines = [line for line in out.splitlines() if line.startswith("\u2570")]
+    assert footer_lines, "expected panel footer border lines"
+    assert any("500 / 262,144 tokens (0.2%)" in line for line in footer_lines)
+    assert all(
+        "500 / 262,144 tokens (0.2%)" not in line
+        for line in out.splitlines()
+        if line.startswith("│")
+    )
 
 
 def test_run_completion_requests_stream_usage(monkeypatch):

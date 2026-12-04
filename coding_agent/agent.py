@@ -15,11 +15,12 @@ tool *call/result* as a step, and the final *answer* to the user:
   yellow, and ``run_shell`` output is coloured by section: ``STDOUT`` in
   green, ``STDERR`` in red (see ``_style_tool_output``).
 * The final **answer** is shown in its own panel.
-* **Context** usage is reported after every step (``Step N · Context: used /
-  max tokens (pct)``): when the proxy reports ``usage`` in the stream (asked
-  for via ``stream_options: {"include_usage": true}``) the loop shows the
-  proxy's own count; otherwise it falls back to counting locally with
-  tiktoken (see :mod:`coding_agent.tokenizer`).
+* **Context** usage is reported on every step as the *footer* of the step's
+  panel (``Step N · Context: used / max tokens (pct%)``): when the proxy
+  reports ``usage`` in the stream (asked for via
+  ``stream_options: {"include_usage": true}``) the loop shows the proxy's own
+  count; otherwise it falls back to counting locally with tiktoken (see
+  :mod:`coding_agent.tokenizer`).
 
 A tool's full output is fed back to the model unless it exceeds
 ``config.py:OUTPUT_MARGIN`` tokens, in which case the model gets a clear error
@@ -158,12 +159,7 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
 
         # If the model didn't call a tool, it's finished and replying to the user
         if not tool_calls:
-            _print_context(
-                console,
-                step + 1,
-                _context_used(sent_tokens, usage, messages),
-                max_context,
-            )
+            used = _context_used(sent_tokens, usage, messages)
             if (message.get("content") or "").strip():
                 # A normal turn has content; that is the answer.
                 console.print()
@@ -172,6 +168,8 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                         message.get("content") or "",
                         title="[b]Answer[/b]",
                         title_align="left",
+                        subtitle=_context_subtitle(step + 1, used, max_context),
+                        subtitle_align="left",
                         style="bold green",
                     )
                 )
@@ -184,6 +182,9 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
             # back to showing the reasoning it did produce as the answer.
             empty_turns += 1
             if empty_turns <= MAX_EMPTY_TURNS:
+                # A retried empty turn shows no panel, so the context report is
+                # printed on its own line here.
+                _print_context(console, step + 1, used, max_context)
                 continue
             console.print()
             console.print(
@@ -191,6 +192,8 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                     reasoning or "",
                     title="[b]Answer[/b]",
                     title_align="left",
+                    subtitle=_context_subtitle(step + 1, used, max_context),
+                    subtitle_align="left",
                     style="bold green",
                 )
             )
@@ -217,18 +220,9 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                 )
                 result = execute_tool(func_name, func_args)
 
-            # Cap only what is printed to the console; the full output is already
-            # stored in ``result`` and fed back into the conversation below.
-            console.print(
-                Panel(
-                    _style_tool_output(_truncate_lines(result, TOOL_OUTPUT_MAX_LINES)),
-                    title=f"[b]Step {step + 1}[/b] · [cyan]{func_name}[/cyan] output",
-                    title_align="left",
-                    style="default",
-                )
-            )
-
-            # Feed the tool output back into the conversation history
+            # Feed the tool output back into the conversation history first, so
+            # the per-step context figure in the panel footer reflects the
+            # conversation as it stands now (this step's additions included).
             messages.append(
                 {
                     "role": "tool",
@@ -237,12 +231,24 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                 }
             )
 
-        # Report how full the context window is after this step: used vs max
-        # tokens, so the operator always sees how close the loop is to the
-        # proxy's limit (and to compaction).
-        _print_context(
-            console, step + 1, _context_used(sent_tokens, usage, messages), max_context
-        )
+            # Cap only what is printed to the console; the full output is already
+            # stored in ``result``. The per-step context usage sits in the panel
+            # footer, so the operator always sees how close the loop is to the
+            # proxy's limit (and to compaction) right where the output is shown.
+            console.print(
+                Panel(
+                    _style_tool_output(_truncate_lines(result, TOOL_OUTPUT_MAX_LINES)),
+                    title=f"[b]Step {step + 1}[/b] · [cyan]{func_name}[/cyan] output",
+                    title_align="left",
+                    subtitle=_context_subtitle(
+                        step + 1,
+                        _context_used(sent_tokens, usage, messages),
+                        max_context,
+                    ),
+                    subtitle_align="left",
+                    style="default",
+                )
+            )
 
     console.print("[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center")
 
@@ -265,12 +271,22 @@ def _context_used(
     return sent_tokens + added
 
 
-def _print_context(console: Console, step_no: int, used: int, max_context: int) -> None:
-    """Print the per-step context usage line: used / max tokens (pct)."""
-    console.print(
+def _context_subtitle(step_no: int, used: int, max_context: int) -> str:
+    """Rich markup for the per-step context usage: used / max tokens (pct%).
+
+    Shown as a panel ``subtitle`` (the box's bottom border) under each step's
+    tool output -- e.g. ``Step 1 Context: 6,040 / 262,144 tokens (2.3%)`` --
+    so the context report sits inside the box next to the output it belongs to.
+    """
+    return (
         f"[dim]Step {step_no}[/dim] Context: [b]{used:,} / {max_context:,} tokens "
         f"({100.0 * used / max_context:.1f}%)"
     )
+
+
+def _print_context(console: Console, step_no: int, used: int, max_context: int) -> None:
+    """Print the per-step context usage line: used / max tokens (pct)."""
+    console.print(_context_subtitle(step_no, used, max_context))
 
 
 def _maybe_compact(

@@ -130,9 +130,11 @@ model's *reasoning* never blur together:
   `STDOUT so far:` / `STDERR so far:` timeout sections match too, and all other
   tools' results pass through unstyled). See `agent.py:_style_tool_output`.
 - **Per-step context usage** (`Step N Context: used / max tokens (pct%)`) is
-  printed after every step so you always see how close the loop is to the
-  proxy's context window; it prefers the proxy's own usage number (see
-  *Context window / compaction*).
+  shown **inside the box**, as the *footer* of each step's panel (the bottom
+  border of the tool-output box, left-aligned; the final answer panel carries
+  it too) so you always see how close the loop is to the proxy's context
+  window, right next to the output it belongs to; it prefers the proxy's own
+  usage number (see *Context window / compaction*).
 - **The final answer** (the model's closing, tool-call-free turn) is shown in
   its own titled panel.
 - **Proxy discovery** (context window / reasoning support) is printed as
@@ -208,8 +210,10 @@ spent it compacts (compressing older turns) before requesting the next step.
   the model, so any single result always fits in the context window and is
   always something compaction could still protect (see *Robustness*). This is
   why the loop never re-uses `COMPACT_MARGIN` for that check.
-- **Per-step context display.** After every step the loop prints
-  `Step N Context: used / max tokens (pct%)`. The number is the proxy's own
+- **Per-step context display.** After every step the loop shows
+  `Step N Context: used / max tokens (pct%)` as the *footer* of the step's
+  panel (the box's bottom border; the final answer panel carries it too).
+  The number is the proxy's own
   where possible: `_run_completion` requests `stream_options: {"include_usage": true}`
   so the proxy reports a `CompletionUsage` in the final stream chunk, and the
   loop shows `usage.prompt_tokens` plus the tokens that step appended (counted
