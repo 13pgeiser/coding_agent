@@ -72,7 +72,7 @@ Test layout:
 tests/
 ├── conftest.py         # shared fixtures (e.g. the tool-call builder)
 ├── test_agent.py       # the tool-calling loop (stubbed client)
-├── test_config_cli.py  # proxy config + CLI prompt assembly
+├── test_config_cli.py  # proxy config + CLI prompt assembly (incl. interactive prompt)
 ├── test_impl.py        # each tool implementation + shared helpers
 ├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
 ├── test_session.py     # session resuming (checkpoints, replay/resume, corrupt / mismatched files)
@@ -93,9 +93,26 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
 
 ## Task / behavior
 
-- The task is **hardcoded** in `coding_agent/cli.py` as `DEFAULT_PROMPT` (run via
-  `main.py`, `make run`, or `python -m coding_agent`). Edit `DEFAULT_PROMPT` to
-  change what the agent does; there is no CLI argument.
+- The task comes from `coding_agent/cli.py:DEFAULT_PROMPT` (run via `main.py`,
+  `make run`, or `python -m coding_agent`); there is no CLI argument.
+  `DEFAULT_PROMPT` is **`None`** (the default), which means the prompt is
+  **entered interactively** at startup: `cli.py:read_interactive_prompt` prints
+  a header and reads lines one at a time (`input()`) until the user presses
+  Enter on an **empty line** or stdin reaches **EOF** (Ctrl-D, or piped input
+  running out). The non-empty lines are joined with newlines to form the
+  prompt, so a multi-line prompt is just several lines typed in a row. An
+  empty submission (immediate empty line / Ctrl-D) exits cleanly with a
+  message instead of running an empty task. To run a hardcoded task instead,
+  set `DEFAULT_PROMPT` to a non-empty string.
+- **Multi-line input, deliberately dependency-free.** Ctrl-J and Shift-Enter
+  are indistinguishable from a plain Enter in line-oriented stdin (Ctrl-J is
+  just the LF byte, and most terminals send nothing special for Shift-Enter),
+  so a terminal-aware readline library such as `prompt_toolkit` -- the usual
+  dependency for multi-line prompts -- cannot reliably offer the "Ctrl-J to
+  break the line" behavior in the first place, and `rich` (already a
+  dependency) has no multi-line prompt primitive. The "empty line submits"
+  protocol above gives multi-line prompts in any terminal with no new
+  dependency, and it degrades gracefully for piped/`echo` input.
 - The agent has eleven tools:
   - `run_shell` (bash, bounded by a 120s timeout — see *Robustness* below)
   - `write_file` (write/overwrite a file, creating parent dirs)
@@ -346,7 +363,8 @@ front, so you always see which model the loop locked onto.
 ## Structure
 
 The Python code lives in the `coding_agent` package; `main.py` is just a thin
-entry point that runs the agent on the hardcoded task.
+entry point that runs the agent on the task from `DEFAULT_PROMPT`
+(interactively typed when it is `None`).
 
 ```
 coding_agent/

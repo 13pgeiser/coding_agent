@@ -4,6 +4,7 @@ These never touch the network: ``test_main_builds_prompt_without_proxy`` stubs
 ``cli.run_agent`` so ``main()`` can be verified without a running LLM proxy.
 """
 
+import pytest
 from openai import OpenAI
 
 import coding_agent
@@ -28,8 +29,9 @@ def test_client_is_openai_instance():
     assert isinstance(config.client, OpenAI)
 
 
-def test_default_prompt_nonempty():
-    assert cli.DEFAULT_PROMPT.strip()
+def test_default_prompt_is_none():
+    # ``None`` means the user types the prompt interactively at startup.
+    assert cli.DEFAULT_PROMPT is None
 
 
 def test_public_api_is_exported():
@@ -50,17 +52,78 @@ def test_version_is_declared():
     assert coding_agent.__version__ == "0.1.0"
 
 
-def test_main_builds_prompt_without_proxy(monkeypatch):
-    """``main()`` assembles the task prompt without needing a proxy."""
+def _typed_input(monkeypatch, lines):
+    """Patch ``builtins.input`` so each call returns the next typed line."""
+    it = iter(lines)
+    monkeypatch.setattr("builtins.input", lambda *a, **k: next(it, ""))
+
+
+def _stub_run_agent(monkeypatch):
     captured = {}
 
     def fake_run_agent(prompt):
         captured["prompt"] = prompt
 
     monkeypatch.setattr(cli, "run_agent", fake_run_agent)
+    return captured
+
+
+def test_main_builds_prompt_without_proxy(monkeypatch):
+    """``main()`` assembles the task prompt without needing a proxy."""
+    captured = _stub_run_agent(monkeypatch)
+    _typed_input(monkeypatch, ["Do the thing", ""])
     cli.main()
 
     prompt = captured["prompt"]
-    assert cli.DEFAULT_PROMPT in prompt
+    assert "Do the thing" in prompt
     assert "The working directory is" in prompt
     assert "Read AGENTS.md if it exists." in prompt
+
+
+def test_main_interactive_multiline_prompt(monkeypatch, capsys):
+    """Several typed lines are joined with newlines; an empty line submits."""
+    captured = _stub_run_agent(monkeypatch)
+    _typed_input(monkeypatch, ["First line", "Second line", ""])
+    cli.main()
+
+    prompt = captured["prompt"]
+    assert "First line\nSecond line" in prompt
+    assert "Read AGENTS.md if it exists." in prompt
+    assert "Type the prompt" in capsys.readouterr().out
+
+
+def test_main_interactive_eof_without_prompt_exits(monkeypatch, capsys):
+    """EOF (Ctrl-D) with no lines typed is a clean exit, not a crash."""
+    _stub_run_agent(monkeypatch)
+
+    def eof_input(*a, **k):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof_input)
+    with pytest.raises(SystemExit):
+        cli.main()
+
+    assert "No prompt provided" in capsys.readouterr().err
+
+
+def test_main_interactive_eof_with_prompt(monkeypatch):
+    """EOF after typed lines submits them (e.g. piped stdin)."""
+    captured = _stub_run_agent(monkeypatch)
+
+    lines = iter(["From a pipe"])
+
+    def piped_input(*a, **k):
+        try:
+            return next(lines)
+        except StopIteration as err:
+            raise EOFError from err
+
+    monkeypatch.setattr("builtins.input", piped_input)
+    cli.main()
+
+    assert "From a pipe" in captured["prompt"]
+
+
+def test_read_interactive_prompt_strips_whitespace(monkeypatch):
+    _typed_input(monkeypatch, ["  hello  ", ""])
+    assert cli.read_interactive_prompt() == "hello"

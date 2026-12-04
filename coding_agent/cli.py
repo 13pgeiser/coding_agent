@@ -1,26 +1,59 @@
 """Command-line entry point for the agent.
 
-Holds the (hardcoded) default task so that the package console script,
-``python -m coding_agent``, and the repo's ``main.py`` all share one definition.
+Holds the (optional) default task so that the package console script,
+``python -m coding_agent``, and the repo's ``main.py`` all share one
+definition. When ``DEFAULT_PROMPT`` is ``None``, the prompt is read
+interactively from the terminal at startup.
 """
 
 import os
+import sys
 
 from . import logger, run_agent
 
-# The task is hardcoded here (there is no CLI argument). Edit this variable to
-# change what the agent does.
-DEFAULT_PROMPT = """
-Allow the user to type directly the prompts (interactively), if
-DEFAULT_PROMPT is None.
+# ``None`` (the default) means the user types the prompt interactively at
+# startup; a non-None string is used verbatim as the hardcoded task.
+DEFAULT_PROMPT = None
 
-Evaluate if it's possible to enter multi-lines prompts (with
-ctrl-j or shift-enter), possibly by using a dependency to simplify.
+_PROMPT_HEADER = (
+    "Type the prompt (one or more lines); press Enter on an empty line "
+    "to submit it, or press Ctrl-D at an empty prompt."
+)
 
-If it's too complex, keep it simple and describe what you've done.
 
-Update AGENTS.md and commit you're changes when you're done.
-"""
+def read_interactive_prompt() -> str:
+    """Read a prompt interactively from stdin.
+
+    Lines are entered one per line (``input()``) until the user presses
+    Enter on an empty line, or stdin reaches EOF (Ctrl-D / piped input
+    running out). The non-empty lines are joined with newlines, so a
+    multi-line prompt is just several lines typed in a row. This needs no
+    new dependency: plain line-oriented stdin cannot distinguish Ctrl-J or
+    Shift-Enter from Enter anyway, so a terminal-aware readline library
+    (e.g. prompt_toolkit) buys nothing here.
+    """
+    print(_PROMPT_HEADER)
+    lines: list[str] = []
+    while True:
+        try:
+            line = input("> " if lines else "Prompt> ")
+        except EOFError:
+            break
+        if not line.strip():
+            break
+        lines.append(line)
+    prompt = "\n".join(lines).strip()
+    if not prompt:
+        print("No prompt provided; exiting.", file=sys.stderr)
+        raise SystemExit(1)
+    return prompt
+
+
+def resolve_prompt() -> str:
+    """Return the task prompt: the hardcoded default, or interactive input."""
+    if DEFAULT_PROMPT is None:
+        return read_interactive_prompt()
+    return DEFAULT_PROMPT
 
 
 def main() -> None:
@@ -31,7 +64,8 @@ def main() -> None:
     logger.setup_logging()
     logger.log(f"session starting (cwd={os.getcwd()})")
 
-    prompt = DEFAULT_PROMPT + f"\nThe working directory is {os.getcwd()}\n"
+    prompt = resolve_prompt()
+    prompt += f"\nThe working directory is {os.getcwd()}\n"
     prompt += "\nRead AGENTS.md if it exists."
     logger.log(f"Prompt:\n{prompt}")
 
