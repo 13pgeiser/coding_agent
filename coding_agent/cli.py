@@ -11,13 +11,13 @@ from . import run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-Discover context window size from the proxy.
-resolve_max_context prefers the OpenAI-standard context_window field,
-then falls back to llama.cpp's meta.n_ctx
-(the running proxy reports that, e.g. n_ctx=262144),
-read off the configured model or the first exposed model to avoid
-having to set it in config.py:MODEL.
-When you're done. Commit you're changes.
+Set reasoning to medium for the models supporting it.
+Display reasoning live in the console when the model is thinking.
+Display the output of the tool calls (you can cap the maximum number of
+lines to display, in the config.py, with a starting value of 50.
+Increase the maximum number of steps to 500.
+Update AGENTS.md.
+When you're done, please commit you're changes.
 """
 
 
