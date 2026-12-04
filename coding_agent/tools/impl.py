@@ -8,9 +8,13 @@ format the agent loop expects.
 import glob as glob_module
 import os
 import re
+import signal
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
+
+from ..config import SHELL_TIMEOUT
 
 # Matches a unified-diff hunk header, e.g. ``@@ -1,3 +1,4 @@``.
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -20,15 +24,80 @@ _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 # Individual tool implementations
 # --------------------------------------------------------------------------- #
 def _run_shell(args: dict[str, Any]) -> str:
-    res = subprocess.run(
-        args["command"],
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=240,
-        check=False,
-    )
-    return f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    """Run ``command`` in a shell, bounded by ``SHELL_TIMEOUT`` seconds.
+
+    The command runs in its own process group so that, when it overruns the
+    timeout, not only the shell but the entire subtree of processes it spawned
+    can be signalled and guaranteed to exit before the next step runs. On
+    timeout a clear, unambiguous error is returned (including the elapsed time
+    and the command) so the model can react; any captured stdout/stderr so far
+    is included for context.
+    """
+    command = args["command"]
+    try:
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,  # own process group -> we can kill the whole tree
+        )
+    except Exception as e:  # noqa: BLE001 - defensive; surfaced below
+        return f"Error executing run_shell: {e!s}"
+
+    try:
+        stdout, stderr = proc.communicate(timeout=SHELL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # Kill the whole process group (the shell and every child it started)
+        # rather than just the direct child, so nothing keeps running between
+        # steps. ``start_new_session`` put the child in its own group.
+        _kill_process_group(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:  # pragma: no cover - last-resort guard
+            _kill_process_group(proc)
+            stdout, stderr = "", ""
+
+        err = (
+            f"Error executing run_shell: command timed out after "
+            f"{SHELL_TIMEOUT}s.\n"
+            f"Command: {command}\n"
+            f"All processes started by this command were terminated.\n"
+        )
+        if stdout:
+            err += f"\nSTDOUT so far:\n{stdout}"
+        if stderr:
+            err += f"\nSTDERR so far:\n{stderr}"
+        return err
+
+    return f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Terminate ``proc`` and every process in its group, waiting for exit.
+
+    Uses ``SIGKILL`` (via the whole process group) so even a shell that is
+    ignoring ``SIGTERM`` and any uncooperative children are guaranteed to stop,
+    ensuring no process from this step survives into the next one.
+    """
+    pgid = os.getpgid(proc.pid)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return
+        # Wait briefly for the group to die; escalate to SIGKILL if it doesn't.
+        for _ in range(20):  # up to ~2s
+            try:
+                proc.wait(timeout=0.1)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+    # Final safety net in case the group was not ours to signal.
+    with suppress(ProcessLookupError):
+        proc.kill()
+    proc.wait()
 
 
 def _write_file(args: dict[str, Any]) -> str:

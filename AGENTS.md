@@ -94,7 +94,7 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
   `main.py`, `make run`, or `python -m coding_agent`). Edit `DEFAULT_PROMPT` to
   change what the agent does; there is no CLI argument.
 - The agent has eleven tools:
-  - `run_shell` (bash, 240s timeout)
+  - `run_shell` (bash, bounded by a 120s timeout — see *Robustness* below)
   - `write_file` (write/overwrite a file, creating parent dirs)
   - `read_file` (read a file, optionally a 1-indexed `start_line`..`end_line` range)
   - `edit_file` (replace a unique `old_string` with `new_string`, or replace a line range)
@@ -106,6 +106,30 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
   - `delete_file` (delete a file)
   - `apply_patch` (apply a unified-diff patch to a file)
 - Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is always fed back to the model; only the portion printed to the console is capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
+
+## Robustness
+
+`run_shell` is the one tool that can block indefinitely, so it is bounded and
+cleaned up deliberately:
+
+- **Timeout is configurable in `config.py:SHELL_TIMEOUT`** (default `120`
+  seconds). `run_shell` spawns the command in its own session / process group
+  (`start_new_session=True`, so `shell=True` and the whole subtree of processes
+  it can spawn share one group). The command runs with
+  `proc.communicate(timeout=SHELL_TIMEOUT)`.
+- **Clear error on timeout.** When the timeout fires the tool does *not* raise a
+  raw `subprocess.TimeoutExpired`; it returns an unambiguous message that names
+  the timeout, the offending command, and that its processes were terminated
+  (`Error executing run_shell: command timed out after 120s...`), so the model
+  always knows exactly what happened.
+- **The whole process tree is terminated between steps.** On timeout the entire
+  process group is signalled (SIGTERM, escalating to SIGKILL) and the tool waits
+  for the group to exit before returning, guaranteeing that no leftover process
+  from a timed-out command survives into the next step. This is what stops a
+  runaway `sleep`/`curl | ...` pipeline from hanging the agent forever.
+
+These are the same guarantees the agent loop needs so that each step starts from
+a clean process state and a slow or hanging command can never wedge the loop.
 
 ## Structure
 

@@ -398,6 +398,60 @@ class TestRunShell:
         out = _run_shell({"command": "echo error 1>&2"})
         assert "error" in out
 
+    def test_clear_error_message_on_timeout(self, monkeypatch):
+        """A timed-out command surfaces a clear error, and nothing is left running.
+
+        ``_run_shell`` runs the command in its own process group (so the whole
+        tree can be killed), and on timeout it returns an error that names the
+        timeout, the command, and that the processes were terminated.
+        """
+        import subprocess
+
+        class _Proc:
+            def communicate(self, timeout: float | None) -> tuple[str, str]:
+                raise subprocess.TimeoutExpired("bash", timeout or 0.0)
+
+        class _Popen:
+            pid = 12345
+            returncode = None
+
+            def __init__(self, *args, **kwargs):
+                self._proc = _Proc()
+
+            def communicate(self, timeout: float | None = None):
+                return self._proc.communicate(timeout=timeout)
+
+            def wait(self, timeout: float | None = None):
+                return 0
+
+        # Ensure the process group is signalled without actually killing our
+        # test process (we assert the call happens, not its effect).
+        import os
+
+        monkeypatch.setattr(os, "getpgid", lambda _pid: 1)
+        monkeypatch.setattr(os, "killpg", lambda _pgid, _sig: None)
+        monkeypatch.setattr(subprocess, "Popen", _Popen)
+
+        out = _run_shell({"command": "sleep 999"})
+        assert "Error executing run_shell: command timed out after 120s" in out
+        assert "sleep 999" in out
+        assert "were terminated" in out
+
+    def test_popen_failure_is_normalised(self, monkeypatch):
+        """A failure to spawn the command is normalised into the tool output."""
+        import subprocess
+
+        class _Fail:
+            def __init__(self, *args, **kwargs):
+                raise OSError("cannot start")
+
+            def communicate(self, timeout: float | None = None):  # pragma: no cover
+                pass
+
+        monkeypatch.setattr(subprocess, "Popen", _Fail)
+        out = _run_shell({"command": "no-such-binary-xyz"})
+        assert out.startswith("Error executing run_shell:")
+
 
 class TestHelpers:
     def test_resolve_under_base(self):

@@ -13,6 +13,7 @@ from .config import (
     MAX_STEPS,
     MODEL,
     REASONING_EFFORT,
+    SHELL_TIMEOUT,
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "MAX_STEPS",
     "MODEL",
     "REASONING_EFFORT",
+    "SHELL_TIMEOUT",
     "SYSTEM_PROMPT",
     "TOOLS",
     "TOOL_FUNCTIONS",

@@ -28,7 +28,7 @@ SYSTEM_PROMPT = (
     "You are an autonomous coding agent. Use the provided tools to write, "
     "test, and debug code until the user's task is fully verified.\n\n"
     "The supported tools are:\n"
-    "- run_shell: Execute a shell command (e.g., run python scripts, pytest, ls, git) (bash, 240s timeout).\n"
+    "- run_shell: Execute a shell command (e.g., run python scripts, pytest, ls, git) (bash, 120s timeout).\n"
     "- write_file: Write or overwrite a file with given content. Creates parent directories if needed.\n"
     "- read_file: Read the contents of a file, optionally a 1-indexed start_line..end_line range.\n"
     "- edit_file: Replace the first unique old_string with new_string, or replace a 1-indexed start_line..end_line range with new_string.\n"

@@ -34,4 +34,11 @@ MAX_STEPS = 500
 # human watching the console sees. Start at 50 lines per tool result.
 TOOL_OUTPUT_MAX_LINES = 50
 
+# Upper bound on how long a single ``run_shell`` call may block before it is
+# forcibly terminated. Set to 120 seconds so a wayward command can never hang
+# the agent indefinitely. Configurable here in one place so operators can tune
+# it without touching the tool implementation. When a command exceeds this, the
+# whole process tree it started is terminated and a clear error is returned.
+SHELL_TIMEOUT = 120
+
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
