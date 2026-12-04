@@ -105,7 +105,7 @@ fallback endpoint and no config file to point elsewhere — the URL is hardcoded
   - `grep` (search file contents for a regex, returning `path:line:content` per match)
   - `delete_file` (delete a file)
   - `apply_patch` (apply a unified-diff patch to a file)
-- Loop is capped at `max_steps=100`; stop when the model stops requesting tools.
+- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. A tool's full output is always fed back to the model; only the portion printed to the console is capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
 
 ## Structure
 

@@ -2,18 +2,26 @@
 
 A small, hand-rolled loop that repeatedly asks the local LLM for the next step
 and executes any tools it requests until it stops asking for tools.
+
+Responses are streamed so the model's *reasoning* (its "thinking") can be shown
+live in the console as it is produced. A tool's full output is always fed back
+to the model; only what is printed to the console is capped (see
+``config.py:TOOL_OUTPUT_MAX_LINES``).
 """
 
 import json
 from typing import cast
 
 from openai.types.chat import ChatCompletionMessageParam
-from openai.types.chat.chat_completion_message_function_tool_call import (
-    ChatCompletionMessageFunctionToolCall,
-)
 
 from . import proxy
-from .config import MODEL, client
+from .config import (
+    MAX_STEPS,
+    MODEL,
+    REASONING_EFFORT,
+    TOOL_OUTPUT_MAX_LINES,
+    client,
+)
 from .tools import TOOLS, execute_tool
 
 SYSTEM_PROMPT = (
@@ -33,9 +41,19 @@ SYSTEM_PROMPT = (
     "- apply_patch: Apply a unified-diff patch to a file.\n"
 )
 
+# A normalised assistant message (dict) carrying any tool calls the model made,
+# ready to append to the conversation history.
+AssistantMessage = dict
 
-def run_agent(task: str, max_steps: int = 100):
-    """Drive the agent on ``task``, returning when it stops requesting tools."""
+
+def run_agent(task: str, max_steps: int | None = None) -> None:
+    """Drive the agent on ``task``, returning when it stops requesting tools.
+
+    ``max_steps`` defaults to ``config.py:MAX_STEPS`` (500).
+    """
+    if max_steps is None:
+        max_steps = MAX_STEPS
+
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": task},
@@ -46,42 +64,151 @@ def run_agent(task: str, max_steps: int = 100):
     max_context = proxy.resolve_max_context()
     print(f"[Proxy] context window: {max_context} tokens")
 
-    for step in range(max_steps):
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=messages,
-            tools=TOOLS,
-        )
+    # Only send ``reasoning_effort`` when the model reports that it supports
+    # reasoning; sending it to a non-reasoning model is unsupported.
+    reasoning_effort = REASONING_EFFORT if proxy.supports_reasoning() else None
+    if reasoning_effort:
+        print(f"[Proxy] reasoning effort: {reasoning_effort}")
 
-        msg = response.choices[0].message
-        # The response object is structurally a valid message param for the next
-        # request; ``cast`` keeps the list typed without a runtime copy.
-        messages.append(cast(ChatCompletionMessageParam, msg))
+    for step in range(max_steps):
+        message, reasoning = _run_completion(messages, reasoning_effort)
+
+        # Show the model's reasoning live while it is being produced.
+        if reasoning:
+            _print_reasoning(reasoning)
+        messages.append(cast(ChatCompletionMessageParam, message))
+
+        tool_calls = message.get("tool_calls") or []
 
         # If the model didn't call a tool, it's finished and replying to the user
-        if not msg.tool_calls:
-            print(f"\n[Done]: {msg.content}")
+        if not tool_calls:
+            print(f"\n[Done]: {message.get('content')}")
             return
 
         # Execute every tool the model requested.
         # This agent only supports function tools; a custom tool call (type="custom")
         # carries a ``custom`` payload rather than ``function`` and is unsupported.
-        for tool_call in msg.tool_calls:
-            if not isinstance(tool_call, ChatCompletionMessageFunctionToolCall):
+        for tool_call in tool_calls:
+            # ``func_name`` is referenced by the (always-run) output print below,
+            # so default it before the branch that assigns the real name.
+            func_name = tool_call.get("function", {}).get("name", "unknown")
+            if tool_call.get("type") != "function" or not tool_call.get("function"):
                 result = "Unknown tool: only function tools are supported"
             else:
-                func_name = tool_call.function.name
-                func_args = json.loads(tool_call.function.arguments)
+                func_name = tool_call["function"]["name"]
+                func_args = json.loads(tool_call["function"]["arguments"] or "{}")
                 print(f"[Step {step + 1}] Calling {func_name}({func_args})")
                 result = execute_tool(func_name, func_args)
+
+            # Cap only what is printed to the console; the full output is already
+            # stored in ``result`` and fed back into the conversation below.
+            print(
+                f"[Step {step + 1}] {func_name} output:\n"
+                f"{_truncate_lines(result, TOOL_OUTPUT_MAX_LINES)}"
+            )
 
             # Feed the tool output back into the conversation history
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": tool_call.id,
+                    "tool_call_id": tool_call["id"],
                     "content": result,
                 }
             )
 
     print("\n[Stopped]: Reached maximum steps.")
+
+
+def _run_completion(
+    messages: list[ChatCompletionMessageParam],
+    reasoning_effort: str | None,
+) -> tuple[AssistantMessage, str]:
+    """Run one streamed completion and return ``(message, reasoning)``.
+
+    Streams the response so the model's reasoning can be shown live. Reasoning
+    fragments (``delta.reasoning``, when the proxy surfaces them) are printed as
+    they arrive; content and function tool calls are accumulated and returned in
+    a normalised assistant message ready to append to ``messages``.
+    """
+    create_kwargs: dict = {
+        "stream": True,
+        "tools": TOOLS,
+        "messages": messages,
+        "model": MODEL,
+    }
+    if reasoning_effort:
+        create_kwargs["reasoning_effort"] = reasoning_effort
+
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls: dict[int, dict] = {}
+    finish_reason: str | None = None
+
+    stream = client.chat.completions.create(**create_kwargs)
+    for chunk in stream:
+        for choice in chunk.choices or []:
+            delta = choice.delta
+            finish_reason = choice.finish_reason or finish_reason
+
+            # Live reasoning: print it as it streams in.
+            reasoning = getattr(delta, "reasoning", None)
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                print(reasoning, end="", flush=True)
+
+            content = getattr(delta, "content", None)
+            if content:
+                content_parts.append(content)
+
+            # Accumulate function tool calls across deltas (id/name/arguments may
+            # arrive fragmented, hence the per-index string accumulation).
+            for call in getattr(delta, "tool_calls", None) or []:
+                index = getattr(call, "index", 0)
+                entry = tool_calls.setdefault(
+                    index, {"id": None, "name": "", "arguments": ""}
+                )
+                if getattr(call, "id", None):
+                    entry["id"] = call.id
+                fn = getattr(call, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        entry["name"] += fn.name
+                    if getattr(fn, "arguments", None):
+                        entry["arguments"] += fn.arguments
+
+    if reasoning_parts:
+        print()  # newline after the live reasoning stream
+
+    tool_call_list = [
+        {
+            "id": tool_calls[i]["id"],
+            "type": "function",
+            "function": {
+                "name": tool_calls[i]["name"],
+                "arguments": tool_calls[i]["arguments"] or "{}",
+            },
+        }
+        for i in sorted(tool_calls)
+        if tool_calls[i]["name"]
+    ]
+
+    message: AssistantMessage = {
+        "role": "assistant",
+        "content": "".join(content_parts) or None,
+        "tool_calls": tool_call_list,
+    }
+    return message, "".join(reasoning_parts)
+
+
+def _print_reasoning(reasoning: str) -> None:
+    """Print collected ``reasoning`` under a labelled header."""
+    print(f"\n[Reasoning] {reasoning}")
+
+
+def _truncate_lines(text: str, max_lines: int) -> str:
+    """Return ``text`` trimmed to ``max_lines`` lines, noting any remainder."""
+    lines = text.splitlines()
+    if len(lines) <= max_lines:
+        return text
+    hidden = len(lines) - max_lines
+    return "\n".join((*lines[:max_lines], f"... ({hidden} more lines hidden)"))

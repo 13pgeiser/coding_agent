@@ -18,4 +18,20 @@ API_KEY = "ignored-locally"
 # The model name must match what the local proxy exposes at ``base_url``.
 MODEL = "ornith-1.5:35b-a3b"
 
+# Reasoning effort for models that expose it (e.g. OpenAI o-series / dedicated
+# reasoning models). Sent to the proxy only when the model reports that it
+# supports reasoning -- see ``coding_agent.proxy.supports_reasoning`` -- so that
+# non-reasoning models never receive an unsupported parameter. ``"medium"`` is a
+# balanced default between depth and speed.
+REASONING_EFFORT = "medium"
+
+# Upper bound on agent steps (one LLM round-trip + its tool executions each).
+# Bumped to 500 so long-horizon tasks can finish without being cut short.
+MAX_STEPS = 500
+
+# Cap on how many lines of a tool's output are printed to the console each step.
+# The full output is always fed back to the model; this only bounds what a
+# human watching the console sees. Start at 50 lines per tool result.
+TOOL_OUTPUT_MAX_LINES = 50
+
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)

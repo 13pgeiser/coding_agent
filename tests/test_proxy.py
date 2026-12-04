@@ -90,3 +90,33 @@ def test_context_window_cast_to_int(monkeypatch):
     monkeypatch.setattr(proxy, "MODEL", "configured")
     _client([_model("configured", context_window="8192")], monkeypatch)
     assert proxy.resolve_max_context() == 8192
+
+
+def test_supports_reasoning_true_from_attribute(monkeypatch):
+    # A top-level ``supports_reasoning`` boolean advertises support.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", supports_reasoning=True)], monkeypatch)
+    assert proxy.supports_reasoning() is True
+
+
+def test_supports_reasoning_false_by_default(monkeypatch):
+    # No indicator -> defer to False so we never send an unsupported parameter.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", meta={"n_ctx": 4096})], monkeypatch)
+    assert proxy.supports_reasoning() is False
+
+
+def test_supports_reasoning_from_meta_dict(monkeypatch):
+    # Reasoning support advertised under ``meta`` is honoured too.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", meta={"supports_reasoning": True})], monkeypatch)
+    assert proxy.supports_reasoning() is True
+
+
+def test_supports_reasoning_reads_named_model(monkeypatch):
+    # The named model's flag is used even when a non-supporting one is first.
+    monkeypatch.setattr(proxy, "MODEL", "the-configured-one")
+    others = [_model("first", meta={"supports_reasoning": False})]
+    configured = _model("the-configured-one", supports_reasoning=True)
+    _client([*others, configured], monkeypatch)
+    assert proxy.supports_reasoning() is True

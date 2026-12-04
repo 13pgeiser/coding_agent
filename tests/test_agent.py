@@ -2,8 +2,9 @@
 
 The loop normally talks to a local LLM proxy; these tests stub the OpenAI
 client so the loop can be exercised without a server running. ``proxy
-.resolve_max_context`` is stubbed (autouse) so the loop never lists the proxy's
-models during these tests either.
+.resolve_max_context`` / ``proxy.supports_reasoning`` are stubbed (autouse) so
+the loop never lists the proxy's models during these tests, and
+``_run_completion`` is stubbed (via ``monkeypatch``) so the loop never streams.
 """
 
 from types import SimpleNamespace
@@ -16,12 +17,16 @@ from coding_agent.agent import SYSTEM_PROMPT, run_agent
 
 # A plausible context window for the stubbed discovery in these tests.
 _STUB_CONTEXT = 262144
+# The configured model does not report reasoning support in these tests, so the
+# loop should not send ``reasoning_effort``.
+_STUB_REASONING = False
 
 
 @pytest.fixture(autouse=True)
-def stub_context(monkeypatch):
+def stub_discovery(monkeypatch):
     """Prevent the loop from listing the proxy's models during agent tests."""
     monkeypatch.setattr(proxy, "resolve_max_context", lambda: _STUB_CONTEXT)
+    monkeypatch.setattr(proxy, "supports_reasoning", lambda: _STUB_REASONING)
 
 
 def test_system_prompt_nonempty():
@@ -30,83 +35,39 @@ def test_system_prompt_nonempty():
 
 def test_reports_discovered_context_window(capsys, monkeypatch):
     """``run_agent`` reports the proxy's discovered context window once."""
-    _install_client(monkeypatch, _Always(_Msg(tool_calls=[])))
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
     run_agent("task")
     out = capsys.readouterr().out
     assert f"[Proxy] context window: {_STUB_CONTEXT} tokens" in out
 
 
-class _Msg:
-    """Minimal stand-in for ``response.choices[0].message``."""
-
-    def __init__(self, tool_calls=None, content="All done."):
-        self.tool_calls = tool_calls or []
-        self.content = content
-
-
-class _Choice:
-    def __init__(self, message):
-        self.message = message
-
-
-class _Resp:
-    def __init__(self, message):
-        self.choices = [_Choice(message)]
-
-
-class _Queued:
-    """``create`` pops the next canned message on each call."""
-
-    def __init__(self, messages):
-        self._messages = list(messages)
-
-    def create(self, **kwargs):
-        return _Resp(self._messages.pop(0))
-
-
-class _Always:
-    """``create`` always returns the same canned message."""
-
-    def __init__(self, message):
-        self._message = message
-
-    def create(self, **kwargs):
-        return _Resp(self._message)
-
-
-def _install_client(monkeypatch, completions):
-    """Patch ``agent.client`` with a stub whose ``.chat.completions.create``
-    returns the given ``completions`` factory, without a running proxy."""
-    chat = SimpleNamespace(completions=completions)
-    wrapper = SimpleNamespace(chat=chat)
-    monkeypatch.setattr(agent, "client", wrapper)
+def test_reasoning_effort_when_supported(capsys, monkeypatch):
+    """``reasoning_effort: <effort>`` is reported only when supported."""
+    monkeypatch.setattr(proxy, "supports_reasoning", lambda: True)
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
+    run_agent("task")
+    out = capsys.readouterr().out
+    assert "[Proxy] reasoning effort: medium" in out
 
 
 def test_empty_tool_call_list_returns_immediately(monkeypatch):
     exec_mock = MagicMock(return_value="ok")
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
     with patch.object(agent, "execute_tool", exec_mock):
-        _install_client(monkeypatch, _Always(_Msg(tool_calls=[])))
         run_agent("task")
     exec_mock.assert_not_called()
 
 
-def test_executes_every_requested_tool(monkeypatch, make_fn_call):
+def test_executes_every_requested_tool(monkeypatch):
     exec_mock = MagicMock(return_value="ok")
+    message = _message(
+        tool_calls=[
+            _tool_call("c1", "run_shell"),
+            _tool_call("c2", "write_file"),
+        ]
+    )
+    _install_completion(monkeypatch, [(message, ""), (_message(tool_calls=[]), "")])
     with patch.object(agent, "execute_tool", exec_mock):
-        _install_client(
-            monkeypatch,
-            _Queued(
-                [
-                    _Msg(
-                        tool_calls=[
-                            make_fn_call("c1", "run_shell"),
-                            make_fn_call("c2", "write_file"),
-                        ]
-                    ),
-                    _Msg(tool_calls=[]),
-                ]
-            ),
-        )
         run_agent("task")
     called = {c.args[0] for c in exec_mock.call_args_list}
     assert called == {"run_shell", "write_file"}
@@ -114,42 +75,187 @@ def test_executes_every_requested_tool(monkeypatch, make_fn_call):
 
 def test_ignores_non_function_tools(monkeypatch):
     exec_mock = MagicMock(return_value="ok")
-
-    class _Custom:  # a non-function ("custom") tool call
-        id = "call_custom"
-        function = SimpleNamespace(name="custom_tool")
-
+    message = _message(tool_calls=[{"id": "call_custom", "type": "custom"}])
+    _install_completion(monkeypatch, [(message, ""), (_message(tool_calls=[]), "")])
     with patch.object(agent, "execute_tool", exec_mock):
-        _install_client(
-            monkeypatch,
-            _Queued([_Msg(tool_calls=[_Custom()]), _Msg(tool_calls=[])]),
-        )
         run_agent("task")
     exec_mock.assert_not_called()
 
 
-def test_runs_until_no_tool_call(monkeypatch, make_fn_call):
+def test_runs_until_no_tool_call(monkeypatch):
     exec_mock = MagicMock(return_value="ok")
+    messages = [
+        _message(tool_calls=[_tool_call("c1", "run_shell")]),
+        _message(tool_calls=[_tool_call("c2", "read_file")]),
+        _message(tool_calls=[]),
+    ]
+    _install_completion(monkeypatch, [(m, "") for m in messages])
     with patch.object(agent, "execute_tool", exec_mock):
-        _install_client(
-            monkeypatch,
-            _Queued(
-                [
-                    _Msg(tool_calls=[make_fn_call("c1", "run_shell")]),
-                    _Msg(tool_calls=[make_fn_call("c2", "read_file")]),
-                    _Msg(tool_calls=[]),
-                ]
-            ),
-        )
         run_agent("task")
     assert exec_mock.call_count == 2
 
 
-def test_stops_after_max_steps(monkeypatch, make_fn_call):
+def test_stops_after_max_steps(monkeypatch):
     exec_mock = MagicMock(return_value="ok")
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    _install_completion(monkeypatch, [(message, "")] * 5)
     with patch.object(agent, "execute_tool", exec_mock):
-        _install_client(
-            monkeypatch, _Always(_Msg(tool_calls=[make_fn_call("c1", "run_shell")]))
-        )
         run_agent("task", max_steps=5)
     assert exec_mock.call_count == 5
+
+
+def test_defaults_to_configured_max_steps(monkeypatch):
+    """``run_agent`` caps at ``config.py:MAX_STEPS`` when none is given."""
+    exec_mock = MagicMock(return_value="ok")
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    _install_completion(monkeypatch, [(message, "")] * 10)
+    with (
+        patch.object(agent, "execute_tool", exec_mock),
+        patch.object(agent, "MAX_STEPS", 3),
+    ):
+        run_agent("task")
+    assert exec_mock.call_count == 3
+
+
+def test_reasoning_is_displayed(capsys, monkeypatch):
+    """``run_agent`` shows the model's reasoning under a labelled header."""
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "let me think")])
+    with patch.object(agent, "execute_tool", MagicMock(return_value="ok")):
+        run_agent("task")
+    out = capsys.readouterr().out
+    assert "[Reasoning] let me think" in out
+
+
+def test_tool_output_capped_in_console(capsys, monkeypatch):
+    """Only the first ``TOOL_OUTPUT_MAX_LINES`` of a tool result are printed."""
+    long_result = "\n".join(f"line{i}" for i in range(1, 61))  # 60 lines
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    _install_completion(monkeypatch, [(message, ""), (_message(tool_calls=[]), "")])
+    with (
+        patch.object(agent, "execute_tool", MagicMock(return_value=long_result)),
+        patch.object(agent, "TOOL_OUTPUT_MAX_LINES", 50),
+    ):
+        run_agent("task")
+    out = capsys.readouterr().out
+    assert "... (10 more lines hidden)" in out
+
+
+def test_truncate_lines_keeps_short_text():
+    assert agent._truncate_lines("a\nb\nc", 10) == "a\nb\nc"
+
+
+def test_truncate_lines_hides_remainder():
+    text = "\n".join(f"line{i}" for i in range(1, 6))  # 5 lines
+    out = agent._truncate_lines(text, 2)
+    assert out == "line1\nline2\n... (3 more lines hidden)"
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def _message(tool_calls=None, content="All done."):
+    """A normalised assistant message (as ``_run_completion`` returns it)."""
+    return {"role": "assistant", "content": content, "tool_calls": tool_calls or []}
+
+
+def _tool_call(call_id, name, arguments="{}"):
+    """A normalised function tool call (as ``_run_completion`` returns it)."""
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def _install_completion(monkeypatch, completions):
+    """Patch ``agent._run_completion`` with the given ``(message, reasoning)`` list.
+
+    The fake pops one completion per call and, once exhausted, keeps returning
+    the last one -- so a terminating (tool-call-free) completion ends the loop.
+    ``run_agent`` is driven by the caller.
+    """
+    sequence = list(completions)
+
+    def _fake(messages, reasoning_effort):
+        return sequence.pop(0) if sequence else sequence[-1]
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+
+
+def test_run_completion_streams_and_accumulates(monkeypatch):
+    """``_run_completion`` streams chunks and accumulates content/reasoning/tools."""
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    def _tool(index, call_id=None, name=None, arguments=None):
+        kwargs = {"index": index}
+        if call_id is not None:
+            kwargs["id"] = call_id
+        if name is not None:
+            kwargs["function"] = SimpleNamespace(name=name)
+        elif arguments is not None:
+            kwargs["function"] = SimpleNamespace(arguments=arguments)
+        return SimpleNamespace(**kwargs)
+
+    chunks = [
+        _chunk(SimpleNamespace(reasoning="let me ", content=None)),
+        _chunk(SimpleNamespace(reasoning="think", content=None)),
+        _chunk(
+            SimpleNamespace(
+                content="running",
+                tool_calls=[_tool(0, call_id="call_1", name="run_shel")],
+            )
+        ),
+        _chunk(
+            SimpleNamespace(
+                content=" lsd",
+                tool_calls=[_tool(0, arguments='{"command": "ls"}')],
+            )
+        ),
+        _chunk(
+            SimpleNamespace(content=None, tool_calls=None), finish_reason="tool_calls"
+        ),
+    ]
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **kw: iter(chunks))
+        )
+    )
+    monkeypatch.setattr(agent, "client", client)
+
+    message, reasoning = agent._run_completion(messages=[], reasoning_effort=None)
+
+    assert reasoning == "let me think"
+    assert message["role"] == "assistant"
+    assert message["content"] == "running lsd"
+    assert len(message["tool_calls"]) == 1
+    call = message["tool_calls"][0]
+    assert call["id"] == "call_1"
+    assert call["function"]["name"] == "run_shel"
+    assert call["function"]["arguments"] == '{"command": "ls"}'
+
+
+def test_run_completion_finishes_without_tool_calls(monkeypatch):
+    """A stream with only content produces a tool-call-free message."""
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    chunks = [_chunk(SimpleNamespace(content="All done."), finish_reason="stop")]
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **kw: iter(chunks))
+        )
+    )
+    monkeypatch.setattr(agent, "client", client)
+
+    message, reasoning = agent._run_completion(messages=[], reasoning_effort=None)
+    assert message["tool_calls"] == []
+    assert message["content"] == "All done."
+    assert reasoning == ""

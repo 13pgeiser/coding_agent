@@ -16,7 +16,7 @@ context window can be discovered without having to set ``config.py:MODEL``.
 
 from .config import MODEL, client
 
-__all__ = ["resolve_max_context"]
+__all__ = ["resolve_max_context", "supports_reasoning"]
 
 
 def _list_models() -> list:
@@ -88,3 +88,35 @@ def resolve_max_context(model: str | None = None) -> int:
     """
     target = model if model is not None else MODEL
     return _context_window_for(_select_model(_list_models(), target))
+
+
+def _reasoning_supported(model) -> bool:
+    """Return whether ``model`` exposes reasoning support.
+
+    Proxies vary in how they advertise reasoning-capable models, so this is
+    deliberately loose: it accepts a top-level ``supports_reasoning`` boolean
+    (as an attribute, or a ``meta`` dict key) and otherwise defers to ``False``
+    -- sending ``reasoning_effort`` to a model that does not support it is
+    unsupported, so silence is the safe default.
+    """
+    flag = getattr(model, "supports_reasoning", None)
+    if flag is not None:
+        return bool(flag)
+
+    meta = getattr(model, "meta", None)
+    if isinstance(meta, dict):
+        return bool(meta.get("supports_reasoning"))
+
+    return False
+
+
+def supports_reasoning(model: str | None = None) -> bool:
+    """Return whether the configured (or named) model supports reasoning.
+
+    Detected from proxy-reported model metadata; see
+    :func:`_reasoning_supported`. Reads the configured model
+    (:data:`coding_agent.config.MODEL`, or ``model`` when given) from the
+    proxy's model list.
+    """
+    target = model if model is not None else MODEL
+    return _reasoning_supported(_select_model(_list_models(), target))
