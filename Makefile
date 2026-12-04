@@ -4,20 +4,22 @@
 #   make run     - same as `make`
 #   make lint    - lint/format-check the codebase with ruff (dev-only tooling)
 #   make ty      - type-check the codebase with ty (dev-only tooling)
-#   make check   - run lint and ty together
+#   make check   - run lint, ty and the test suite together
+#   make coverage- run the test suite with a coverage report
 #   make mrproper - remove the venv and all generated/build artifacts
 
 PYTHON ?= python3
 VENV := venv
 
-.PHONY: run lint ty check mrproper
+.PHONY: run lint ty test coverage mrproper check
 
 # The venv interpreter is the sentinel that tells Make the environment is set up.
 # It has no prerequisites, so this recipe runs only when the venv is missing:
 # the very first build (or after `make mrproper`) creates the venv and installs
 # ALL requirements -- runtime via requirements.txt plus dev tooling via
-# requirements-dev.txt (ruff, ty). Once the venv exists, `make run`, `make lint`,
-# `make ty`, etc. never reinstall anything.
+# requirements-dev.txt (ruff, ty, and pytest/pytest-cov for the test suite). Once
+# the venv exists, `make run`, `make lint`, `make ty`, `make test`, etc. never
+# reinstall anything.
 $(VENV)/bin/python:
 	rm -rf $(VENV)
 	$(PYTHON) -m venv $(VENV)
@@ -39,8 +41,17 @@ lint: $(VENV)/bin/python
 ty: $(VENV)/bin/python
 	./$(VENV)/bin/ty check --python ./$(VENV)
 
-# Run every quality check: ruff (lint + format) and ty (type check).
-check: lint ty
+# Run the test suite with pytest. The suite stubs the OpenAI client (and the
+# agent's proxy) so it runs end-to-end with no local LLM server.
+test: $(VENV)/bin/python
+	./$(VENV)/bin/python -m pytest
+
+# Run the test suite with a per-line coverage report over the package.
+coverage: $(VENV)/bin/python
+	./$(VENV)/bin/python -m pytest --cov=coding_agent --cov-report=term-missing
+
+# Run every quality check: ruff (lint + format), ty (type check), and pytest.
+check: lint ty test
 
 # Thorough cleanup: drop the virtualenv and every generated artifact.
 mrproper:

@@ -19,3 +19,16 @@ build-backend = "setuptools.build_meta"
 
 [setuptools]
 packages = ["coding_agent", "coding_agent.tools"]
+
+[tool.pytest.ini_options]
+# Tests live in the top-level ``tests`` directory (outside the shipped package)
+# and are collected/run with `./venv/bin/python -m pytest` (see `make test`).
+# ``pythonpath = ["."]`` lets the tests import `coding_agent` without installing.
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+
+[tool.coverage.run]
+# `make coverage` reports coverage of the agent package against the tests.
+branch = true
+source = ["coding_agent"]

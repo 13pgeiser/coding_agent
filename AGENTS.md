@@ -9,15 +9,17 @@ make          # bootstrap the venv (if needed), install requirements, run main.p
 make run      # same as `make`
 make lint     # lint/format-check with ruff (dev-only; see requirements-dev.txt)
 make ty       # type-check with ty (dev-only; see requirements-dev.txt)
-make check    # lint + format-check + type-check (make lint && make ty)
+make test     # run the pytest suite (no proxy needed; the client is stubbed)
+make coverage # run the pytest suite with a per-line coverage report
+make check    # lint + format-check + type-check + tests (make lint && make ty && make test)
 make mrproper # remove the venv and all generated/build artifacts
 ```
 
 The venv (`./venv`) is the build sentinel: it is created and **all** requirements
 (runtime via `requirements.txt` plus dev tooling via `requirements-dev.txt`, i.e.
-ruff and ty) are installed exactly once, the first time any `make` target runs
-(or after `make mrproper`). Every subsequent invocation reuses the existing venv
-and never reinstalls anything.
+ruff, ty, and pytest) are installed exactly once, the first time any `make` target
+runs (or after `make mrproper`). Every subsequent invocation reuses the existing
+venv and never reinstalls anything.
 
 Manual setup (same effect as `make run`):
 
@@ -34,7 +36,8 @@ Requirements are pinned in `requirements.txt` (`openai==3.60.0`).
 
 Ruff (lint/format) and ty (type checker) are dev-only tools, configured in
 `pyproject.toml` / installed from `requirements-dev.txt` (`ruff==0.17.6`,
-`ty==1.1.0`), since neither is needed to run the agent. Run the checks with:
+`ty==1.1.0`, plus `pytest==8.4.0` / `pytest-cov==7.0.0` for the tests), since
+neither is needed to run the agent. Run the checks with:
 
 ```bash
 make check   # or make lint && make ty
@@ -46,6 +49,36 @@ make check   # or make lint && make ty
 imports resolve. The messages and tools passed to the OpenAI SDK are typed with
 the SDK's own TypedDicts (`ChatCompletionMessageParam`,
 `ChatCompletionFunctionToolParam`), which is what lets `ty` validate them.
+
+## Testing
+
+The suite lives in the top-level `tests/` directory (outside the `coding_agent`
+package) and runs **without a proxy**: the agent loop is driven against a stubbed
+OpenAI client, and the tool implementations are exercised directly.
+
+```bash
+make test        # or: ./venv/bin/python -m pytest
+make coverage     # or: ./venv/bin/python -m pytest --cov=coding_agent --cov-report=term-missing
+```
+
+Coverage is configured in `pyproject.toml` (`[tool.pytest.ini_options]` sets
+`testpaths = ["tests"]` and `pythonpath = ["."]`; `[tool.coverage.run]` sets
+`source = ["coding_agent"]`). The whole suite runs on `make check`.
+
+Test layout:
+
+```
+tests/
+├── conftest.py         # shared fixtures (e.g. the tool-call builder)
+├── test_agent.py       # the tool-calling loop (stubbed client)
+├── test_config_cli.py  # proxy config + CLI prompt assembly
+├── test_impl.py        # each tool implementation + shared helpers
+└── test_tools.py       # execute_tool dispatch + tool schema shapes
+```
+
+`tests/test_tools.py` (plus `test_impl.py`) is the pytest port of the repo's
+original hand-rolled `test_tools.py` runner — its assertions are preserved and
+folded into the same suite, so there is now one runner that `make check` runs.
 
 ## Prerequisites (the thing that breaks)
 
@@ -88,4 +121,5 @@ coding_agent/
 Schemas and implementations are split from the loop, and proxy settings are
 isolated in `config.py`, so each concern can be changed independently.
 
-- `Makefile` — venv bootstrap + run wrapper (`make run` / `make mrproper`).
+- `Makefile` — venv bootstrap + run/lint/ty/test wrapper (`make run` / `make
+  test` / `make coverage` / `make check` / `make mrproper`).
