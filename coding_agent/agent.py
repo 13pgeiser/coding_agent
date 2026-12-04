@@ -11,7 +11,9 @@ tool *call/result* as a step, and the final *answer* to the user:
   of thought rather than output.
 * **Steps** are grouped with ``rich`` horizontal rules and every tool call /
   result is wrapped in a ``rich`` panel with a coloured title, so the command
-  output is obvious at a glance.
+  output is obvious at a glance. The call line shows the JSON arguments in
+  yellow, and ``run_shell`` output is coloured by section: ``STDOUT`` in
+  green, ``STDERR`` in red (see ``_style_tool_output``).
 * The final **answer** is shown in its own panel.
 * **Context** usage is reported after every step (``Step N · Context: used /
   max tokens (pct)``): when the proxy reports ``usage`` in the stream (asked
@@ -32,7 +34,9 @@ from openai import APIError
 from openai.types import CompletionUsage
 from openai.types.chat import ChatCompletionMessageParam
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
+from rich.text import Text
 
 from . import proxy
 from .compaction import CompactionResult, compact_conversation
@@ -208,7 +212,8 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
                 func_args = json.loads(tool_call["function"]["arguments"] or "{}")
                 console.print(
                     f"[dim]Step {step + 1}[/dim] "
-                    f"Calling [cyan]{func_name}[/cyan][dim]({func_args})[/dim]"
+                    f"Calling [cyan]{func_name}[/cyan]"
+                    f"[yellow]({escape(str(func_args))})[/yellow]"
                 )
                 result = execute_tool(func_name, func_args)
 
@@ -216,7 +221,7 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
             # stored in ``result`` and fed back into the conversation below.
             console.print(
                 Panel(
-                    _truncate_lines(result, TOOL_OUTPUT_MAX_LINES),
+                    _style_tool_output(_truncate_lines(result, TOOL_OUTPUT_MAX_LINES)),
                     title=f"[b]Step {step + 1}[/b] · [cyan]{func_name}[/cyan] output",
                     title_align="left",
                     style="default",
@@ -455,6 +460,32 @@ def _run_completion(
         "tool_calls": tool_call_list,
     }
     return message, "".join(reasoning_parts), usage
+
+
+def _style_tool_output(text: str) -> Text:
+    """Render a tool result so ``STDOUT`` and ``STDERR`` are visibly distinct.
+
+    ``run_shell`` prefixes its output with ``STDOUT:`` / ``STDERR:`` section
+    labels (``STDOUT so far:`` / ``STDERR so far:`` on timeout). A line
+    starting with ``STDOUT`` switches the body colour to green, one starting
+    with ``STDERR`` to red (the label lines themselves are bold). Results from
+    the other tools carry no such labels, so they pass through unstyled and the
+    plain text rendered is identical either way.
+    """
+    styled = Text()
+    body_style: str | None = None
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("STDOUT"):
+            body_style = "green"
+        elif line.startswith("STDERR"):
+            body_style = "red"
+        base = body_style or "default"
+        style = f"bold {body_style}" if line.startswith(("STDOUT", "STDERR")) else base
+        styled.append(line, style=style)
+        if i != len(lines) - 1:
+            styled.append("\n", style=base)
+    return styled
 
 
 def _truncate_lines(text: str, max_lines: int) -> str:

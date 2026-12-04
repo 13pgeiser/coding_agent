@@ -123,7 +123,12 @@ model's *reasoning* never blur together:
   call line (`Step N Calling tool(args)`); every tool call and its result is
   wrapped in a coloured **panel** with a title (`Step N · tool output`), and the
   output text is shown inside the panel body. This is the primary visual
-  separation between command output and reasoning.
+  separation between command output and reasoning. The call line's JSON
+  arguments are shown in **yellow** (`[yellow]({args})[/yellow]`, escaped so
+  brackets in arguments cannot break Rich markup), and `run_shell` output is
+  coloured per section — **`STDOUT` green, `STDERR` red** (bold labels; the
+  `STDOUT so far:` / `STDERR so far:` timeout sections match too, and all other
+  tools' results pass through unstyled). See `agent.py:_style_tool_output`.
 - **Per-step context usage** (`Step N Context: used / max tokens (pct%)`) is
   printed after every step so you always see how close the loop is to the
   proxy's context window; it prefers the proxy's own usage number (see
