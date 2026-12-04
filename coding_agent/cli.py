@@ -11,10 +11,15 @@ from . import run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-Integrate Rich library to have a cleaner and more colorful output.
-Separate the steps, make the command output and the reasoning output
-obvious in the console.
+Implement precise token counting (you may use a dependency if needed).
+And add support for compaction with a token margin (32768, configurable).
+Evaluate the possibilities available for compaction and select the one
+that will have the highest success continuing the task correctly after
+the compaction process did take place.
 Update AGENTS.md and commit you're changes when you're done.
+
+Important, the process is currently running in coding_agent. Do not kill
+yourself.
 """
 
 
