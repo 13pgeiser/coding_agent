@@ -3,6 +3,7 @@
 These exercise the tool *implementations* (not the LLM loop) so they run
 without needing a proxy. Run with:  ./venv/bin/python test_tools.py
 """
+
 import os
 import tempfile
 
@@ -85,7 +86,9 @@ def main_fn():
 
     # --- edit_file: line range replacement ---
     execute_tool("write_file", {"path": f, "content": "a\nb\nc\nd\ne\n"})
-    execute_tool("edit_file", {"path": f, "start_line": 2, "end_line": 3, "new_string": "B3\n"})
+    execute_tool(
+        "edit_file", {"path": f, "start_line": 2, "end_line": 3, "new_string": "B3\n"}
+    )
     out = execute_tool("read_file", {"path": f})
     check("edit_file line range", out, "a\nB3\nd\ne\n")
 
@@ -103,17 +106,29 @@ def main_fn():
     check("edit_file requires new_string", out, contains="requires new_string")
 
     # --- edit_file: both modes errors ---
-    out = execute_tool("edit_file", {"path": f, "old_string": "a", "new_string": "b", "start_line": 1})
+    out = execute_tool(
+        "edit_file", {"path": f, "old_string": "a", "new_string": "b", "start_line": 1}
+    )
     check("edit_file both modes errors", out, contains="not both")
 
     # --- glob ---
-    for name in ["keep.py", "drop.txt", "sub/one.py", "sub/two.py", "sub/nested/deep.py"]:
+    for name in [
+        "keep.py",
+        "drop.txt",
+        "sub/one.py",
+        "sub/two.py",
+        "sub/nested/deep.py",
+    ]:
         p = os.path.join(tmp, name)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w") as fh:
             fh.write("x")
     out = execute_tool("glob", {"pattern": "**/*.py", "path": tmp})
-    check("glob **/*.py finds deep py", out, contains=os.path.join("sub", "nested", "deep.py"))
+    check(
+        "glob **/*.py finds deep py",
+        out,
+        contains=os.path.join("sub", "nested", "deep.py"),
+    )
     check("glob **/*.py matches 4 files", out.count(".py"), 4)
 
     # --- glob: pattern-only (cwd-relative) ---
@@ -155,4 +170,5 @@ def main_fn():
 
 if __name__ == "__main__":
     import sys
+
     sys.exit(0 if main_fn() else 1)

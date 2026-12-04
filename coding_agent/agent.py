@@ -41,15 +41,17 @@ def run_agent(task: str, max_steps: int = 100):
         for tool_call in msg.tool_calls:
             func_name = tool_call.function.name
             func_args = json.loads(tool_call.function.arguments)
-            print(f"[Step {step+1}] Calling {func_name}({func_args})")
+            print(f"[Step {step + 1}] Calling {func_name}({func_args})")
 
             result = execute_tool(func_name, func_args)
 
             # Feed the tool output back into the conversation history
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": result,
-            })
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": result,
+                }
+            )
 
     print("\n[Stopped]: Reached maximum steps.")

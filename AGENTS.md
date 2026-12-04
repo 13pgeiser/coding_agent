@@ -6,6 +6,7 @@ Local LLM-driven coding agent built as a hand-rolled OpenAI tool-calling loop.
 
 ```bash
 make run       # bootstrap the venv (if needed), install requirements, run main.py
+make lint      # lint/format-check with ruff (dev-only; see requirements-dev.txt)
 make mrproper  # remove the venv and all generated/build artifacts
 ```
 
@@ -17,6 +18,17 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 ```
 
 Requirements are pinned in `requirements.txt` (`openai==3.60.0`).
+
+## Linting / formatting
+
+Ruff is configured in `pyproject.toml` and kept as a **dev-only** dependency in
+`requirements-dev.txt` (`ruff==0.17.6`), since it is not needed to run the agent.
+Install it (after the venv exists) and run the checks with:
+
+```bash
+./venv/bin/pip install -r requirements-dev.txt   # or: make lint
+./venv/bin/ruff check . && ./venv/bin/ruff format --check .
+```
 
 ## Prerequisites (the thing that breaks)
 

@@ -1,0 +1,8 @@
+# Development-only dependencies.
+#
+# These are NOT required to run the agent (`requirements.txt` covers the
+# runtime). They only add tooling for the project's quality checks.
+#
+# Install with:  ./venv/bin/pip install -r requirements-dev.txt
+# Use with:      ./venv/bin/ruff check .   (or: make lint)
+ruff==0.17.6

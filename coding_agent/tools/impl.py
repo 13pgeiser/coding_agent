@@ -8,20 +8,26 @@ format the agent loop expects.
 import glob as glob_module
 import os
 import subprocess
-from typing import Any, Callable, Dict, List
+from collections.abc import Callable
+from typing import Any
 
 
 # --------------------------------------------------------------------------- #
 # Individual tool implementations
 # --------------------------------------------------------------------------- #
-def _run_shell(args: Dict[str, Any]) -> str:
+def _run_shell(args: dict[str, Any]) -> str:
     res = subprocess.run(
-        args["command"], shell=True, capture_output=True, text=True, timeout=240
+        args["command"],
+        shell=True,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
     )
     return f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
 
 
-def _write_file(args: Dict[str, Any]) -> str:
+def _write_file(args: dict[str, Any]) -> str:
     path = args["path"]
     directory = os.path.dirname(path)
     if directory:
@@ -31,13 +37,13 @@ def _write_file(args: Dict[str, Any]) -> str:
     return f"Successfully wrote {len(args['content'])} characters to {path}"
 
 
-def _read_file(args: Dict[str, Any]) -> str:
-    with open(args["path"], "r", encoding="utf-8") as f:
+def _read_file(args: dict[str, Any]) -> str:
+    with open(args["path"], encoding="utf-8") as f:
         lines = f.readlines()
     return _read_range(lines, args)
 
 
-def _edit_file(args: Dict[str, Any]) -> str:
+def _edit_file(args: dict[str, Any]) -> str:
     path = args["path"]
     old_string = args.get("old_string")
     new_string = args.get("new_string")
@@ -47,7 +53,7 @@ def _edit_file(args: Dict[str, Any]) -> str:
     if new_string is None:
         raise ValueError("edit_file requires new_string")
 
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         content = f.read()
 
     if old_string is not None:
@@ -82,7 +88,7 @@ def _edit_file(args: Dict[str, Any]) -> str:
     return f"Successfully edited {path}"
 
 
-def _glob(args: Dict[str, Any]) -> str:
+def _glob(args: dict[str, Any]) -> str:
     pattern = args["pattern"]
     base = args.get("path") or "."
     full_pattern = _resolve_pattern(pattern, base)
@@ -92,7 +98,7 @@ def _glob(args: Dict[str, Any]) -> str:
     return "\n".join(matches)
 
 
-def _list_dir(args: Dict[str, Any]) -> str:
+def _list_dir(args: dict[str, Any]) -> str:
     path = args.get("path") or "."
     entries = sorted(os.listdir(path))
     if not entries:
@@ -108,7 +114,7 @@ def _list_dir(args: Dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- #
 # Dispatch table (built after the implementations so the names resolve)
 # --------------------------------------------------------------------------- #
-TOOL_FUNCTIONS: Dict[str, Callable[[Dict[str, Any]], str]] = {
+TOOL_FUNCTIONS: dict[str, Callable[[dict[str, Any]], str]] = {
     "run_shell": _run_shell,
     "write_file": _write_file,
     "read_file": _read_file,
@@ -118,7 +124,7 @@ TOOL_FUNCTIONS: Dict[str, Callable[[Dict[str, Any]], str]] = {
 }
 
 
-def execute_tool(name: str, args: Dict[str, Any]) -> str:
+def execute_tool(name: str, args: dict[str, Any]) -> str:
     """Run a named tool with the given arguments and return its result string."""
     try:
         handler = TOOL_FUNCTIONS.get(name)
@@ -126,7 +132,7 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
             return f"Unknown tool: {name}"
         return handler(args)
     except Exception as e:  # noqa: BLE001 - surfaced to the model as tool output
-        return f"Error executing {name}: {str(e)}"
+        return f"Error executing {name}: {e!s}"
 
 
 # --------------------------------------------------------------------------- #
@@ -161,7 +167,7 @@ def _validate_range(start_line, end_line, n_lines):
         )
 
 
-def _read_range(lines: List[str], args: Dict[str, Any]) -> str:
+def _read_range(lines: list[str], args: dict[str, Any]) -> str:
     """Apply the optional start_line/end_line range to file lines."""
     start_line = args.get("start_line")
     end_line = args.get("end_line")

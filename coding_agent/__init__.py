@@ -10,18 +10,18 @@ Public API::
 from .agent import SYSTEM_PROMPT, run_agent
 from .cli import DEFAULT_PROMPT, main
 from .config import MODEL, client
-from .tools import TOOL_FUNCTIONS, execute_tool, TOOLS
+from .tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
 __all__ = [
-    "run_agent",
-    "SYSTEM_PROMPT",
-    "main",
     "DEFAULT_PROMPT",
+    "MODEL",
+    "SYSTEM_PROMPT",
     "TOOLS",
     "TOOL_FUNCTIONS",
-    "execute_tool",
-    "MODEL",
     "client",
+    "execute_tool",
+    "main",
+    "run_agent",
 ]
 
 __version__ = "0.1.0"

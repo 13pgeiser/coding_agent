@@ -14,7 +14,10 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "The bash command to run"}
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command to run",
+                    }
                 },
                 "required": ["command"],
             },
@@ -95,7 +98,10 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "Glob pattern to match"},
+                    "pattern": {
+                        "type": "string",
+                        "description": "Glob pattern to match",
+                    },
                     "path": {
                         "type": "string",
                         "description": "Optional base directory to search within (defaults to the current directory)",
