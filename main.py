@@ -303,5 +303,5 @@ def run_agent(task: str, max_steps: int = 100):
     print("\n[Stopped]: Reached maximum steps.")
 
 if __name__ == "__main__":
-    prompt = "Update the tools to support read_file (ranged), edit_file, glob, list_dir. Commit when you're done."
+    prompt = "Move the python code in a package (coding_agent) and reorganize the code to make it more maintainable. Commit when you've finished."
     run_agent(prompt)
