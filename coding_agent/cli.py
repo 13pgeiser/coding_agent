@@ -11,13 +11,10 @@ from . import run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-Improve the overall robustness.
-the tools should not block for more than 120s
-(configurable in config.py).
-If it fails, the error message must be clear.
-Make sure that all the processes that are started are really
-terminated between each steps.
-Update AGENTS.md. When you're done, please commit you're changes.
+Integrate Rich library to have a cleaner and more colorful output.
+Separate the steps, make the command output and the reasoning output
+obvious in the console.
+Update AGENTS.md and commit you're changes when you're done.
 """
 
 
