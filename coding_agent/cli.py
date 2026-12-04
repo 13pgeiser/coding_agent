@@ -11,10 +11,25 @@ from . import run_agent
 # The task is hardcoded here (there is no CLI argument). Edit this variable to
 # change what the agent does.
 DEFAULT_PROMPT = """
-The json display in the tool calls is in dark green. Any chance to make
-it yellow or orange?
-In the tool output, it would be nice to have STDOUT and STDERR in
-different colors.
+Could you put the context information within the box? Like this for example
+
+╭─ Step 1 · list_dir output ──────────────────────────────────────────╮
+│ dir: .git                                                           │
+│ file: .gitignore                                                    │
+│ dir: .pytest_cache                                                  │
+│ dir: .ruff_cache                                                    │
+│ file: AGENTS.md                                                     │
+│ file: Makefile                                                      │
+│ dir: __pycache__                                                    │
+│ dir: coding_agent                                                   │
+│ file: main.py                                                       │
+│ file: pyproject.toml                                                │
+│ file: requirements-dev.txt                                          │
+│ file: requirements.txt                                              │
+│ dir: tests                                                          │
+│ dir: venv                                                           │
+╰─ Step 1 Context: 6,040 / 262,144 tokens (2.3%)──────────────────────╯
+
 
 Commit your changes when you're done.
 """
