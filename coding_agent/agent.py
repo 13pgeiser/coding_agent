@@ -29,6 +29,7 @@ from . import proxy
 from .compaction import CompactionResult, compact_conversation
 from .config import (
     COMPACT_MARGIN,
+    MAX_EMPTY_TURNS,
     MAX_STEPS,
     REASONING_EFFORT,
     TOOL_OUTPUT_MAX_LINES,
@@ -93,6 +94,11 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
     if reasoning_effort:
         console.print(f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]")
 
+    # Count consecutive empty turns (reasoning with no content) so the loop can
+    # give up retrying after ``MAX_EMPTY_TURNS`` and fall back to showing the
+    # reasoning it did produce as the answer.
+    empty_turns = 0
+
     for step in range(max_steps):
         # Before requesting the next step, make sure the conversation still fits
         # within the proxy's context budget. Once the budget is spent, compact
@@ -115,7 +121,7 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
             )
             return
 
-        message, _ = _run_completion(console, messages, reasoning_effort, model)
+        message, reasoning = _run_completion(console, messages, reasoning_effort, model)
 
         # The model's reasoning was already shown live as it was streamed in
         # (see ``_run_completion``); here we only append its turn (content +
@@ -126,16 +132,39 @@ def run_agent(task: str, max_steps: int | None = None) -> None:
 
         # If the model didn't call a tool, it's finished and replying to the user
         if not tool_calls:
+            if (message.get("content") or "").strip():
+                # A normal turn has content; that is the answer.
+                console.print()
+                console.print(
+                    Panel(
+                        message.get("content") or "",
+                        title="[b]Answer[/b]",
+                        title_align="left",
+                        style="bold green",
+                    )
+                )
+                return
+            # An empty turn (reasoning with no content -- e.g. the proxy streams
+            # reasoning then finishes with empty content, dropping the final
+            # content chunk) is not a genuine answer. Ask once more for the same
+            # turn (the retry recovers a dropped final chunk); if the proxy keeps
+            # producing empty turns, give up after ``MAX_EMPTY_TURNS`` and fall
+            # back to showing the reasoning it did produce as the answer.
+            empty_turns += 1
+            if empty_turns <= MAX_EMPTY_TURNS:
+                continue
             console.print()
             console.print(
                 Panel(
-                    message.get("content") or "",
+                    reasoning or "",
                     title="[b]Answer[/b]",
                     title_align="left",
                     style="bold green",
                 )
             )
             return
+
+        empty_turns = 0
 
         # Execute every tool the model requested.
         # This agent only supports function tools; a custom tool call (type="custom")

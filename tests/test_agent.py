@@ -213,6 +213,41 @@ def test_truncate_lines_hides_remainder():
     assert out == "line1\nline2\n... (3 more lines hidden)"
 
 
+def test_empty_turn_retries_then_falls_back_to_reasoning(capsys, monkeypatch):
+    """A turn with reasoning but no content is not a final answer.
+
+    The loop retries an empty turn (reasoning with no content -- e.g. a proxy
+    that streams reasoning then finishes with empty content, dropping the final
+    content chunk). After ``MAX_EMPTY_TURNS`` it gives up and shows the
+    reasoning it produced as the answer rather than printing an empty box.
+    """
+    _install_completion(
+        monkeypatch,
+        [
+            (_message(content=None), "first reasoning"),
+            (_message(content=None), "second reasoning"),
+        ],
+    )
+    run_agent("task")
+    out = capsys.readouterr().out
+    # The fallback answer shows the reasoning it produced, not an empty box.
+    assert "second reasoning" in out
+
+
+def test_empty_turn_recovery_on_retry(capsys, monkeypatch):
+    """An empty turn followed by a content turn recovers on the retry."""
+    _install_completion(
+        monkeypatch,
+        [
+            (_message(content=None), "reasoning"),
+            (_message(content="Recovered answer"), ""),
+        ],
+    )
+    run_agent("task")
+    out = capsys.readouterr().out
+    assert "Recovered answer" in out
+
+
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #

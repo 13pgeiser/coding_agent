@@ -48,6 +48,17 @@ TOOL_OUTPUT_MAX_LINES = 50
 # whole process tree it started is terminated and a clear error is returned.
 SHELL_TIMEOUT = 120
 
+# Upper bound on consecutive *empty* assistant turns (reasoning with no
+# content) the loop will retry before giving up. The loop treats a turn as the
+# final answer only when it carries text; a turn that streams only reasoning and
+# no content (e.g. some proxies finish with empty content after a "thinking"
+# chapter) is not an answer, so the loop asks once more for the same turn. When
+# the proxy keeps producing empty turns this cap stops an infinite retry and the
+# loop falls back to showing the reasoning it did produce as the answer. Set to
+# 1 (a single extra retry) as a modest safety net: enough to recover from a
+# single dropped final-content chunk without letting a wedged proxy spin forever.
+MAX_EMPTY_TURNS = 1
+
 # Token margin that bounds how close to the proxy's context window the loop
 # lets the conversation get before it compacts. While ``max_context - COMPACT_MARGIN``
 # tokens remain the loop runs freely; once the budget is spent it compacts
