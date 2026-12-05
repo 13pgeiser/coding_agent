@@ -30,7 +30,7 @@ MODEL: str | None = None
 # supports reasoning -- see ``coding_agent.proxy.supports_reasoning`` -- so that
 # non-reasoning models never receive an unsupported parameter. ``"medium"`` is a
 # balanced default between depth and speed.
-REASONING_EFFORT = "medium"
+REASONING_EFFORT = "high"
 
 # Upper bound on agent steps (one LLM round-trip + its tool executions each).
 # Bumped to 500 so long-horizon tasks can finish without being cut short.

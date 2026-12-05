@@ -246,6 +246,8 @@ def run_agent(
             reasoning_effort = (
                 REASONING_EFFORT if proxy.supports_reasoning(model) else None
             )
+            # ugly workaround
+            reasoning_effort = 'high'
             if reasoning_effort:
                 console.print(
                     f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]"
