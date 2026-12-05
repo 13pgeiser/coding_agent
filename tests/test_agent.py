@@ -32,6 +32,13 @@ def stub_discovery(monkeypatch):
     monkeypatch.setattr(proxy, "supports_reasoning", lambda model=None: _STUB_REASONING)
 
 
+@pytest.fixture(autouse=True)
+def reset_finish_reason(monkeypatch):
+    """The loop reads ``agent.last_finish_reason`` after every completion; make
+    sure stubbed completions (which never set it) start from a clean slate."""
+    monkeypatch.setattr(agent, "last_finish_reason", None)
+
+
 def test_system_prompt_nonempty():
     assert SYSTEM_PROMPT.strip()
 
@@ -798,3 +805,101 @@ def test_run_completion_captures_stream_usage(monkeypatch):
         messages=[], reasoning_effort=None, console=Console(), model="test-model"
     )
     assert got is usage
+
+
+# --------------------------------------------------------------------------- #
+# Malformed / truncated tool-call arguments (must not crash the run)
+# --------------------------------------------------------------------------- #
+def test_malformed_tool_arguments_answered_with_error(monkeypatch, capsys):
+    """Malformed arguments JSON is answered through the tool result channel.
+
+    Models do emit malformed JSON arguments; the loop must not let a
+    ``JSONDecodeError`` escape. Instead the call is answered with an
+    ``Error executing {name}: arguments were not valid JSON: ...`` tool result,
+    the tool is not executed, and the loop continues.
+    """
+    exec_mock = MagicMock(return_value="ok")
+    bad = _tool_call("c1", "run_shell", arguments='{"command": "ls "')  # truncated
+    _install_completion(
+        monkeypatch,
+        [(_message(tool_calls=[bad]), ""), (_message(tool_calls=[]), "")],
+    )
+    with patch.object(agent, "execute_tool", exec_mock):
+        run_agent("task")
+    exec_mock.assert_not_called()
+    out = capsys.readouterr().out
+    # The message is printed inside a (narrow) panel, so allow wrapping:
+    # check the two halves rather than the full line.
+    assert "Error executing run_shell: arguments were" in out
+    assert "not valid JSON" in out
+    assert "Retry the call" in out
+
+
+def test_truncated_response_tells_model_to_retry(monkeypatch, capsys):
+    """A ``finish_reason == "length"`` turn with tool calls is answered with a
+    clear "response was truncated" tool result instead of crashing."""
+    exec_mock = MagicMock(return_value="ok")
+    truncated = _message(
+        tool_calls=[
+            _tool_call(
+                "c1", "write_file", arguments='{"path": "x", "content": "partial'
+            )
+        ],
+        content=None,
+    )
+
+    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+        agent.last_finish_reason = "length"
+        return truncated, "", None
+
+    with (
+        patch.object(agent, "_run_completion", _fake),
+        patch.object(agent, "execute_tool", exec_mock),
+    ):
+        # The stub always truncates, so the loop answers the truncation and
+        # re-requests until the step cap -- the point is that it never crashes.
+        run_agent("task", max_steps=3)
+    exec_mock.assert_not_called()
+    out = capsys.readouterr().out
+    assert "response was truncated" in out
+    assert "finish_reason='length'" in out
+    assert "Error executing write_file" in out
+
+
+def test_truncated_turn_without_tool_calls_retries_as_empty_turn(monkeypatch, capsys):
+    """A truncated turn with no tool calls is treated like an empty turn: after
+    ``MAX_EMPTY_TURNS`` retries the loop shows what the model produced."""
+
+    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+        agent.last_finish_reason = "length"
+        return _message(content="Partial answer", tool_calls=[]), "thinking...", None
+
+    with (
+        patch.object(agent, "_run_completion", _fake),
+        patch.object(agent, "execute_tool", MagicMock(return_value="ok")),
+        patch.object(agent, "MAX_EMPTY_TURNS", 2),
+    ):
+        run_agent("task")
+    out = capsys.readouterr().out
+    assert "Partial answer" in out
+
+
+def test_run_completion_records_finish_reason(monkeypatch):
+    """``_run_completion`` records the proxy's finish reason for the loop."""
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    chunks = [_chunk(SimpleNamespace(content="All done."), finish_reason="length")]
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **kw: iter(chunks))
+        )
+    )
+    monkeypatch.setattr(agent, "client", client)
+    agent._run_completion(
+        messages=[], reasoning_effort=None, console=Console(), model="m"
+    )
+    assert agent.last_finish_reason == "length"

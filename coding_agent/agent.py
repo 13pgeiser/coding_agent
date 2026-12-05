@@ -78,6 +78,14 @@ from .tools import TOOLS, execute_tool
 # then falls back to counting locally instead of failing every step.
 _STREAM_USAGE_ENABLED = True
 
+# The ``finish_reason`` the proxy reported for the last completion (e.g.
+# ``"stop"``, ``"length"``). Set by ``_run_completion`` and read by the loop
+# right after each call: ``"length"`` means the model was cut off mid-response
+# (typically mid-arguments of a tool call), so the loop can tell the model its
+# response was truncated through the tool result channel instead of letting a
+# ``JSONDecodeError`` escape the loop.
+last_finish_reason: str | None = None
+
 SYSTEM_PROMPT = (
     "You are an autonomous coding agent. Use the provided tools to write, "
     "test, and debug code until the user's task is fully verified.\n\n"
@@ -289,6 +297,10 @@ def run_agent(
             message, reasoning, usage = _run_completion(
                 console, messages, reasoning_effort, model, step_no=step + 1
             )
+            # ``_run_completion`` records the proxy's finish reason for this
+            # completion (``last_finish_reason``); capture it here so the loop
+            # can spot a response that was cut off mid-way (``"length"``).
+            finish_reason = last_finish_reason
 
             # The model's reasoning was already shown live as it was streamed in
             # (see ``_run_completion``); here we only append its turn (content +
@@ -308,6 +320,88 @@ def run_agent(
                 logger.log(f"step {step + 1} content:\n{message['content']}")
 
             tool_calls = message.get("tool_calls") or []
+
+            # The proxy cut the response off mid-way (``finish_reason ==
+            # "length"``) -- typically mid-arguments of a tool call, leaving
+            # behind arguments that are not valid JSON. Tell the model through
+            # the normal tool result channel that its response was truncated
+            # and to retry with a shorter one, instead of letting a
+            # ``JSONDecodeError`` escape the loop and aborting the run. When
+            # the turn carried no tool calls, treat it like an empty turn (a
+            # truncated turn is no genuine answer): retry a few times, then
+            # fall back to showing whatever content/reasoning it produced.
+            if finish_reason == "length":
+                logger.log(
+                    f"step {step + 1}: response truncated "
+                    "(finish_reason='length'); "
+                    + (
+                        f"telling the model to retry with a shorter response "
+                        f"({len(tool_calls)} tool call(s) answered with a "
+                        "truncation error)"
+                        if tool_calls
+                        else "treating it as an empty turn and retrying"
+                    )
+                )
+                if tool_calls:
+                    truncated_error = (
+                        "Error executing {name}: the model's response was "
+                        "truncated mid-way (finish_reason='length'); the "
+                        "tool-call arguments may be incomplete. Retry the "
+                        "same call with a shorter response."
+                    )
+                    for tool_call in tool_calls:
+                        name = tool_call.get("function", {}).get("name", "unknown")
+                        result = truncated_error.format(name=name)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call["id"],
+                                "content": result,
+                            }
+                        )
+                        logger.log(f"step {step + 1} tool result ({name}): {result}")
+                        step_used = _context_used(sent_tokens, usage, messages)
+                        _log_context(step + 1, step_used, max_context)
+                        console.print(
+                            Panel(
+                                result,
+                                title=(
+                                    f"[b]Step {step + 1}[/b] · "
+                                    f"[cyan]{name}[/cyan] output"
+                                ),
+                                title_align="left",
+                                subtitle=_context_subtitle(
+                                    step + 1, step_used, max_context
+                                ),
+                                subtitle_align="left",
+                                style="default",
+                            )
+                        )
+                    session.save_session(
+                        session_file, task=task, step=step + 1, messages=messages
+                    )
+                    continue
+                empty_turns += 1
+                if empty_turns <= MAX_EMPTY_TURNS:
+                    _print_context(
+                        console,
+                        step + 1,
+                        _context_used(sent_tokens, usage, messages),
+                        max_context,
+                    )
+                    continue
+                session.clear_session(session_file)
+                logger.log(f"session finished; removed {session_file}")
+                console.print()
+                console.print(
+                    Panel(
+                        (message.get("content") or "") or reasoning or "",
+                        title="[b]Answer[/b]",
+                        title_align="left",
+                        style="bold green",
+                    )
+                )
+                return
 
             # If the model didn't call a tool, it's finished and replying to the
             # user
@@ -392,17 +486,35 @@ def run_agent(
                     )
                 else:
                     func_name = tool_call["function"]["name"]
-                    func_args = json.loads(tool_call["function"]["arguments"] or "{}")
-                    logger.log(
-                        f"step {step + 1} tool call: {func_name} "
-                        f"args={json.dumps(func_args, default=str)}"
-                    )
-                    console.print(
-                        f"[dim]Step {step + 1}[/dim] "
-                        f"Calling [cyan]{func_name}[/cyan]"
-                        f"[yellow]({escape(str(func_args))})[/yellow]"
-                    )
-                    result = execute_tool(func_name, func_args)
+                    # Models do emit malformed arguments JSON; keep it from
+                    # escaping the loop -- answer that one call with an error
+                    # telling the model to retry, and move on.
+                    try:
+                        func_args = json.loads(
+                            tool_call["function"]["arguments"] or "{}"
+                        )
+                    except json.JSONDecodeError as e:
+                        result = (
+                            f"Error executing {func_name}: arguments were not "
+                            f"valid JSON: {e}. Retry the call with well-formed "
+                            "JSON arguments."
+                        )
+                        logger.log(
+                            f"step {step + 1}: {func_name} arguments were not "
+                            f"valid JSON ({e}); raw arguments: "
+                            f"{tool_call['function']['arguments']}"
+                        )
+                    else:
+                        logger.log(
+                            f"step {step + 1} tool call: {func_name} "
+                            f"args={json.dumps(func_args, default=str)}"
+                        )
+                        console.print(
+                            f"[dim]Step {step + 1}[/dim] "
+                            f"Calling [cyan]{func_name}[/cyan]"
+                            f"[yellow]({escape(str(func_args))})[/yellow]"
+                        )
+                        result = execute_tool(func_name, func_args)
 
                 # Feed the tool output back into the conversation history first,
                 # so the per-step context figure in the panel footer reflects the
@@ -887,6 +999,9 @@ def _run_completion(
             f"{getattr(usage, 'total_tokens', None)}"
         )
     logger.log(f"completion finished: finish_reason={finish_reason!r}")
+
+    global last_finish_reason
+    last_finish_reason = finish_reason
 
     tool_call_list = [
         {

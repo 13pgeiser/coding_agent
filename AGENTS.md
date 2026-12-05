@@ -305,6 +305,26 @@ cleaned up deliberately:
 These are the same guarantees the agent loop needs so that each step starts from
 a clean process state and a slow or hanging command can never wedge the loop.
 
+**Malformed or truncated tool-call arguments never abort the run.** Models do
+emit invalid JSON in a tool call's `arguments`, and a response cut off mid-way
+(`finish_reason == "length"`, typically mid-arguments) leaves behind arguments
+that are not valid JSON either. Neither case crashes the loop:
+
+- The per-call parse (`json.loads` of `tool_call["function"]["arguments"]`) is
+  guarded with `try/except json.JSONDecodeError`: a bad call is answered
+  through the normal tool result channel with
+  `Error executing {name}: arguments were not valid JSON: ...` (and logged
+  with the raw arguments), the tool is not executed, and the loop continues so
+  the model can simply retry the call.
+- The proxy's `finish_reason` for each completion is recorded by
+  `_run_completion` (exposed as `agent.last_finish_reason`) and inspected by
+  the loop. A turn with `finish_reason == "length"` that requested tools is
+  answered for every one of those calls with a clear
+  "the model's response was truncated mid-way ... retry with a shorter
+  response" tool result; a truncated turn with no tool calls is treated like
+  an empty turn (retried up to `MAX_EMPTY_TURNS`, then what the model produced
+  is shown as the answer).
+
 **Tool output is bounded to `config.py:OUTPUT_MARGIN` (default `8192` tokens).**
 Any of the eleven tools can produce an output larger than the compaction
 budget (an unbounded `grep`, a whole large file via `read_file`, a chatty
