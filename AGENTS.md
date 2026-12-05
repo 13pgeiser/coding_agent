@@ -151,6 +151,14 @@ model's *reasoning* never blur together:
   either way. On a non-terminal stdout (pipes, captures, tests) `rich` degrades
   gracefully: no in-place redrawing happens and the completed panel is simply
   printed once the stream ends.
+- **Per-step wait spinner.** While a step waits on the proxy -- before any
+  streamed fragment has arrived -- the console shows a subtle animated `rich`
+  spinner with a live elapsed-time readout (a `Live` display with
+  `auto_refresh`, e.g. `⠋ Step 1 · waiting for the model 12.3s`), so the loop
+  never looks silent or stuck between steps. The spinner is handed over to the
+  live `Thinking` panel the moment reasoning starts streaming, and it is
+  skipped entirely on a non-terminal stdout (pipes, captures, tests), where
+  the output is unchanged.
 - **Steps** are grouped with a `Coding Agent` horizontal rule and a per-step
   call line (`Step N Calling tool(args)`); every tool call and its result is
   wrapped in a coloured **panel** with a title (`Step N · tool output`), and the

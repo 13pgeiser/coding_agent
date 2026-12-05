@@ -17,6 +17,13 @@ tool *call/result* as a step, and the final *answer* to the user:
   first fragment arrives and grows in place on every later fragment, so a long
   thinking phase visibly progresses instead of looking like a hang, and the
   completed panel is left in place when the step's stream ends.
+* **Spinner.** While a step waits on the proxy -- before any fragment has
+  streamed in -- a subtle animated ``rich`` spinner with a live
+  elapsed-time readout is shown (a ``Live`` display with ``auto_refresh``),
+  so the wait between steps feels responsive instead of silent. It is
+  replaced by the live Thinking panel as soon as reasoning starts streaming,
+  and it is skipped entirely on non-terminal consoles (pipes, captures,
+  tests), where the output is unchanged.
 * **Steps** are grouped with ``rich`` horizontal rules and every tool call /
   result is wrapped in a ``rich`` panel with a coloured title, so the command
   output is obvious at a glance. The call line shows the JSON arguments in
@@ -38,6 +45,7 @@ printed to the console is line-capped (see ``config.py:TOOL_OUTPUT_MAX_LINES``).
 
 import json
 import os
+import time
 from typing import cast
 
 from openai import APIError
@@ -47,6 +55,7 @@ from rich.console import Console
 from rich.live import Live
 from rich.markup import escape
 from rich.panel import Panel
+from rich.spinner import Spinner
 from rich.text import Text
 
 from . import logger, proxy, session
@@ -277,7 +286,7 @@ def run_agent(
                 return
 
             message, reasoning, usage = _run_completion(
-                console, messages, reasoning_effort, model
+                console, messages, reasoning_effort, model, step_no=step + 1
             )
 
             # The model's reasoning was already shown live as it was streamed in
@@ -647,6 +656,30 @@ def _maybe_compact(
     return result
 
 
+class _StepSpinner:
+    """A renderable showing an animated spinner and the elapsed time.
+
+    Displayed in a ``rich`` ``Live`` (``auto_refresh=True``) while a step
+    waits on the proxy -- before any fragment has streamed in -- so the loop
+    gives the operator a live sense of activity instead of silence. The
+    spinner frame and the elapsed readout are recomputed on every refresh, so
+    both animate while the step is in flight.
+    """
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+        self._spinner = Spinner("dots")
+        self._start = time.monotonic()
+
+    def __rich__(self) -> Text:
+        now = time.monotonic()
+        text = Text()
+        text.append_text(cast(Text, self._spinner.render(now)))
+        text.append(f" {self._label}", style="dim")
+        text.append(f" {now - self._start:.1f}s", style="bold")
+        return text
+
+
 def _thinking_panel(reasoning: str) -> Panel:
     """The blue-bordered ``Thinking`` panel wrapping the streamed reasoning.
 
@@ -666,6 +699,7 @@ def _run_completion(
     messages: list[ChatCompletionMessageParam],
     reasoning_effort: str | None,
     model: str,
+    step_no: int | None = None,
 ) -> tuple[AssistantMessage, str, CompletionUsage | None]:
     """Run one streamed completion and return ``(message, reasoning, usage)``.
 
@@ -678,6 +712,15 @@ def _run_completion(
     reasoning *distinct* from tool output -- the model thinks *before* it
     calls a tool, so rendering it inline would bleed into the tool-output
     panel -- while still showing it live rather than only after the step.
+
+    While the step is still waiting on the proxy -- before any fragment has
+    arrived -- an animated ``rich`` spinner with a live elapsed-time readout
+    (``_StepSpinner`` in a ``Live`` display with ``auto_refresh``) is shown,
+    so each step visibly indicates activity instead of silence between steps.
+    The display is handed over to the live Thinking panel the moment reasoning
+    starts streaming. On a non-terminal console the spinner is skipped
+    entirely (``rich`` cannot animate there), so piped/captured output is
+    unchanged. ``step_no`` (optional) names the step in the spinner label.
 
     Proxies differ in convention, so both are checked -- OpenAI o-series
     expose ``delta.reasoning`` while llama.cpp proxies surface each fragment
@@ -750,6 +793,25 @@ def _run_completion(
     # leaves the completed panel on the console.
     live: Live | None = None
 
+    # Spinner: while the step waits for the first streamed fragment the
+    # console would otherwise be silent, so show an animated spinner with a
+    # live elapsed-time readout. Skipped on non-terminal consoles, where
+    # ``rich`` cannot animate and the captured output stays unchanged.
+    spinner: Live | None = None
+    if console.is_terminal:
+        label = (
+            f"Step {step_no} · waiting for the model"
+            if step_no
+            else "waiting for the model"
+        )
+        spinner = Live(
+            _StepSpinner(label),
+            console=console,
+            auto_refresh=True,
+            refresh_per_second=4,
+        )
+        spinner.start()
+
     try:
         for chunk in stream:
             # The final stream chunk carries the proxy-reported token usage
@@ -772,6 +834,11 @@ def _run_completion(
                     reasoning = extra.get("reasoning_content")
                 if reasoning:
                     reasoning_parts.append(reasoning)
+                    # Reasoning is streaming now: hand the display over from
+                    # the wait spinner to the live Thinking panel below.
+                    if spinner is not None:
+                        spinner.stop()
+                        spinner = None
                     # Keep the Thinking panel in sync with the streamed text:
                     # start the Live display on the first fragment, then
                     # update (and refresh) it on every later one so the panel
@@ -804,8 +871,10 @@ def _run_completion(
                         if getattr(fn, "arguments", None):
                             entry["arguments"] += fn.arguments
     finally:
-        # Finalise the display (leaving the completed panel on the console), or
-        # undo it if the stream died mid-way.
+        # Finalise the displays (leaving the completed panel on the console),
+        # or undo them if the stream died mid-way.
+        if spinner is not None:
+            spinner.stop()
         if live is not None:
             live.stop()
 

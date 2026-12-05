@@ -95,7 +95,7 @@ def test_crash_leaves_session_file(session_file, monkeypatch):
     """An interrupted run leaves the checkpoint behind for the next start."""
     calls = {"n": 0}
 
-    def _fake(console, messages, reasoning_effort, model):
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return _message(tool_calls=[_tool_call("c1", "run_shell")]), "", None
@@ -131,7 +131,7 @@ def test_crash_between_tool_calls_reverts_to_step_start(session_file, monkeypatc
     """
     calls = {"n": 0}
 
-    def _fake(console, messages, reasoning_effort, model):
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return (
@@ -166,7 +166,7 @@ def test_crash_between_tool_calls_reverts_to_step_start(session_file, monkeypatc
     # Resuming drops the incomplete assistant turn and re-runs the step.
     seen = {}
 
-    def _fake2(console, messages, reasoning_effort, model):
+    def _fake2(console, messages, reasoning_effort, model, step_no=None):
         seen["n"] = len(messages)
         return _message(tool_calls=[]), "", None
 
@@ -180,7 +180,7 @@ def test_resume_replays_history_and_continues(session_file, capsys, monkeypatch)
     # Run 1: one tool step, then a crash before the run finished.
     calls = {"n": 0}
 
-    def _fake1(console, messages, reasoning_effort, model):
+    def _fake1(console, messages, reasoning_effort, model, step_no=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return _message(tool_calls=[_tool_call("c1", "run_shell")]), "", None
@@ -197,7 +197,7 @@ def test_resume_replays_history_and_continues(session_file, capsys, monkeypatch)
     # picks up at the step after the crash -- step 1 is not re-executed.
     seen = {}
 
-    def _fake2(console, messages, reasoning_effort, model):
+    def _fake2(console, messages, reasoning_effort, model, step_no=None):
         seen["n"] = len(messages)
         return _message(tool_calls=[]), "", None
 
@@ -238,7 +238,7 @@ def test_resume_drops_incomplete_tool_call_turn(session_file, monkeypatch):
 
     seen = {}
 
-    def _fake(console, messages, reasoning_effort, model):
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
         seen["n"] = len(messages)
         return _message(tool_calls=[]), "", None
 
@@ -268,7 +268,7 @@ def test_task_mismatch_starts_fresh(session_file, capsys, monkeypatch):
     )
     seen = {}
 
-    def _fake(console, messages, reasoning_effort, model):
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
         seen["n"] = len(messages)
         return _message(tool_calls=[]), "", None
 
@@ -307,7 +307,7 @@ def _install_completion(monkeypatch, completions):
     """
     sequence = [c if len(c) == 3 else (*c, None) for c in completions]
 
-    def _fake(console, messages, reasoning_effort, model):
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
         return sequence.pop(0) if sequence else sequence[-1]
 
     monkeypatch.setattr(agent, "_run_completion", _fake)

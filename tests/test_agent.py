@@ -126,7 +126,7 @@ def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
     message = _message(tool_calls=[_tool_call("c1", "run_shell")])
     calls = {"n": 0}
 
-    def _fake(messages, reasoning_effort, console=None, model=None):
+    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
         # Only the first completion (which requests the tool call) is allowed;
         # any further one would be the doomed request the fix must avoid.
         if calls["n"] > 0:
@@ -321,7 +321,7 @@ def test_ctrl_c_after_completed_step_resumes_at_next_step(tmp_path, monkeypatch)
     step0 = _message(tool_calls=[_tool_call("c1", "run_shell")])
     calls = {"n": 0}
 
-    def _fake(messages, reasoning_effort, console=None, model=None):
+    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return step0, "", None
@@ -351,7 +351,7 @@ def test_ctrl_c_at_discovery_checkpoints_start_step(tmp_path, monkeypatch):
     checkpoints, so the next run resumes at step 1."""
     calls = {"n": 0}
 
-    def _fake(messages, reasoning_effort, console=None, model=None):
+    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
         calls["n"] += 1
         raise KeyboardInterrupt
 
@@ -537,6 +537,122 @@ def test_run_completion_falls_back_when_proxy_rejects_stream_options(
     assert "falling back" in capsys.readouterr().out
 
 
+def _fake_live_factory(monkeypatch):
+    """Replace ``agent.Live`` with a recorder and return its instance list."""
+    instances: list = []
+
+    class _FakeLive:
+        def __init__(self, renderable, console=None, **kwargs):
+            self.renderable = renderable
+            self.started = False
+            self.stopped = False
+            instances.append(self)
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+        def update(self, renderable, refresh=False):
+            self.renderable = renderable
+
+    monkeypatch.setattr(agent, "Live", _FakeLive)
+    return instances
+
+
+def test_step_spinner_renders_label_and_elapsed_time():
+    """``_StepSpinner`` shows its label and a live elapsed-time readout."""
+    spinner = agent._StepSpinner("Step 3 · waiting for the model")
+    rendered = str(spinner.__rich__())
+    assert "Step 3" in rendered
+    assert "waiting for the model" in rendered
+    assert "s" in rendered  # the elapsed-time readout (e.g. "0.0s")
+
+
+def test_run_completion_shows_spinner_while_waiting(monkeypatch):
+    """``_run_completion`` shows a wait spinner on a terminal console until
+    the stream ends (and skips it on a non-terminal console)."""
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **kw: iter([_chunk(SimpleNamespace(content="ok"))])
+            )
+        )
+    )
+    monkeypatch.setattr(agent, "client", client)
+
+    # Terminal console: the spinner is started before the stream and stopped
+    # when it ends.
+    instances = _fake_live_factory(monkeypatch)
+    agent._run_completion(
+        console=Console(force_terminal=True),
+        messages=[],
+        reasoning_effort=None,
+        model="m",
+        step_no=2,
+    )
+    assert len(instances) == 1
+    spinner = instances[0]
+    assert spinner.started and spinner.stopped
+    assert isinstance(spinner.renderable, agent._StepSpinner)
+    assert "Step 2" in str(spinner.renderable.__rich__())
+
+    # Non-terminal console: no spinner at all, so captured output is unchanged.
+    instances.clear()
+    agent._run_completion(
+        console=Console(),
+        messages=[],
+        reasoning_effort=None,
+        model="m",
+        step_no=2,
+    )
+    assert instances == []
+
+
+def test_run_completion_hands_spinner_over_to_thinking_panel(monkeypatch):
+    """When reasoning starts streaming, the wait spinner is stopped and the
+    live Thinking panel takes over."""
+
+    def _chunk(delta, finish_reason=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+        )
+
+    chunks = [
+        _chunk(SimpleNamespace(reasoning="let me ", content=None)),
+        _chunk(SimpleNamespace(reasoning="think", content="ok"), finish_reason="stop"),
+    ]
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **kw: iter(chunks))
+        )
+    )
+    monkeypatch.setattr(agent, "client", client)
+
+    instances = _fake_live_factory(monkeypatch)
+    _message, reasoning, _usage = agent._run_completion(
+        console=Console(force_terminal=True),
+        messages=[],
+        reasoning_effort=None,
+        model="m",
+        step_no=1,
+    )
+    # Two displays: the wait spinner, then the live Thinking panel.
+    assert len(instances) == 2
+    spinner, thinking = instances
+    assert isinstance(spinner.renderable, agent._StepSpinner)
+    assert spinner.started and spinner.stopped
+    assert thinking.started and thinking.stopped
+    assert reasoning == "let me think"
+
+
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
@@ -565,7 +681,7 @@ def _install_completion(monkeypatch, completions):
     """
     sequence = [c if len(c) == 3 else (*c, None) for c in completions]
 
-    def _fake(messages, reasoning_effort, console=None, model=None):
+    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
         return sequence.pop(0) if sequence else sequence[-1]
 
     monkeypatch.setattr(agent, "_run_completion", _fake)
