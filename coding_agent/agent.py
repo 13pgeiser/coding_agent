@@ -111,6 +111,14 @@ def run_agent(
     A checkpoint whose task differs from ``task`` is discarded (the task
     changed, so the saved history is not the one this run wants to continue).
 
+    **Ctrl-C is handled gracefully in the loop.** A ``KeyboardInterrupt``
+    mid-run is caught, a clean abort message is logged and printed, and the
+    checkpoint is (re)written with the conversation as it stands -- trimmed
+    back to a replay-valid state when the signal lands mid-step (see
+    :func:`_abort_resume_step`) -- so the next start resumes exactly where the
+    run stopped. The interrupt is then re-raised, so the process still exits
+    non-zero.
+
     Everything the run does is appended to the log file (``config.py:LOG_FILE``)
     by :mod:`coding_agent.logger` -- discovery, every step, full reasoning and
     tool output (uncapped), compaction, and every stop reason. Any exception
@@ -179,6 +187,16 @@ def run_agent(
                 f"session resumed: replayed {len(messages)} message(s) from "
                 f"{session_file}, continuing at step {start_step + 1}"
             )
+
+    # The step currently in flight; a Ctrl-C abort records it in the checkpoint
+    # (the loop re-binds ``step`` on every iteration, so this starts at the
+    # step a resumed run would re-enter). ``assistant_step`` is the step that
+    # requested the last assistant turn in ``messages``: the abort handler
+    # needs it to know which step a completed trailing conversation belongs to
+    # (a Ctrl-C at the start of a step and one right after the previous step
+    # finished look identical in the conversation alone).
+    step = start_step
+    assistant_step = start_step
 
     try:
         # Discover which model to ask for once, up front. When ``config.py:MODEL``
@@ -266,6 +284,7 @@ def run_agent(
             # (see ``_run_completion``); here we only append its turn (content +
             # any tool calls) to history.
             messages.append(cast(ChatCompletionMessageParam, message))
+            assistant_step = step
 
             # Checkpoint the session: a crash now re-enters the loop at *this*
             # step -- on replay the trailing (incomplete) assistant turn is
@@ -425,11 +444,88 @@ def run_agent(
         console.print(
             "[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center"
         )
+    except KeyboardInterrupt:
+        # Graceful in-loop abort: a Ctrl-C mid-run is caught here instead of
+        # propagating raw. Log a clean abort message and (re)write the
+        # checkpoint with the conversation as it stands -- trimmed back to a
+        # replay-valid state when the signal lands mid-step -- so the next
+        # start resumes exactly where this run stopped, even when the
+        # interrupt arrives between a tool call and the checkpoint write that
+        # would otherwise cover it. The file is left in place (never cleared):
+        # a finished run removes it, an aborted one keeps it, which is
+        # precisely what makes the next run a resume.
+        resume_step = _abort_resume_step(messages, step, assistant_step)
+        session.save_session(
+            session_file, task=task, step=resume_step, messages=messages
+        )
+        logger.log(
+            f"session aborted by the user (Ctrl-C) during step {step + 1}; "
+            f"checkpoint {session_file} (re)written -- the next run resumes "
+            f"at step {resume_step + 1}"
+        )
+        console.print(
+            "[yellow]Aborted[/yellow]: interrupted by Ctrl-C; the session was "
+            f"checkpointed to [b]{session_file}[/b] -- the next run resumes "
+            "where it left off.",
+            justify="center",
+        )
+        # Re-raise so the process still exits non-zero (and the cli's handler
+        # / excepthook still record the interrupt).
+        raise
     except Exception:
         # Append the crash (with its full traceback) to the log, then re-raise
         # so the process still exits non-zero / the caller still sees it.
         logger.log_exception(f"agent run crashed on task: {task!r}")
         raise
+
+
+def _abort_resume_step(messages: list, step: int, assistant_step: int) -> int:
+    """Trim ``messages`` in place to a state valid to replay after a Ctrl-C
+    abort during ``step``, and return the step a resumed loop should re-enter.
+
+    ``assistant_step`` is the step that requested the last assistant turn in
+    ``messages`` (it equals ``step`` while ``step`` is in flight). A Ctrl-C
+    can land mid-step: after the assistant turn has been appended but before
+    any tool result, or *between* tool calls (some of the turn's calls
+    answered, others not). The latter leaves the conversation with an
+    assistant turn whose tool calls are only partly answered -- a state the
+    proxy would reject -- so the whole step (the turn and its partial
+    results) is trimmed and re-run on resume. When the conversation instead
+    ends on a *complete* step, the resume continues at the step after the one
+    that produced it (``assistant_step + 1``) -- the same value a Ctrl-C at
+    the start of the next step's completion would compute, since that step has
+    not yet contributed an assistant turn to ``messages``.
+    """
+    if not messages:
+        return step
+    last = messages[-1]
+    if last.get("role") == "assistant":
+        # No tool results after this turn yet: with tool calls, replay drops
+        # the trailing turn and re-runs the step; without, the turn is simply
+        # asked for again at the same step.
+        return step
+    # The last message is a tool result: walk back to the assistant turn whose
+    # calls these results answer.
+    for i in range(len(messages) - 2, -1, -1):
+        prev = messages[i]
+        if prev.get("role") != "assistant":
+            continue
+        calls = prev.get("tool_calls")
+        if not calls:
+            # An assistant turn without tool calls ends the answered block.
+            break
+        answered = {
+            m.get("tool_call_id") for m in messages[i + 1 :] if m.get("role") == "tool"
+        }
+        if len(answered) >= len(calls):
+            # Every call in the step has its result: the step is complete, so
+            # the resume continues at the step after the one that produced it.
+            return assistant_step + 1
+        # Partial results: drop the step (assistant turn + its partial
+        # results) so the checkpoint replays to a conversation valid to send.
+        del messages[i:]
+        return step
+    return step
 
 
 def _context_used(

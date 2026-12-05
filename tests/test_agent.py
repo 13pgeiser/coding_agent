@@ -7,6 +7,8 @@ the loop never lists the proxy's models during these tests, and
 ``_run_completion`` is stubbed (via ``monkeypatch``) so the loop never streams.
 """
 
+import json
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -246,6 +248,124 @@ def test_empty_turn_recovery_on_retry(capsys, monkeypatch):
     run_agent("task")
     out = capsys.readouterr().out
     assert "Recovered answer" in out
+
+
+# --------------------------------------------------------------------------- #
+# Graceful Ctrl-C (in-loop abort)
+# --------------------------------------------------------------------------- #
+def test_ctrl_c_aborts_gracefully_and_rewrites_checkpoint(
+    tmp_path, monkeypatch, capsys
+):
+    """A Ctrl-C during a tool call is caught in the loop, logged, and checkpointed.
+
+    The interrupt lands after the assistant turn was appended but before any
+    tool result; the checkpoint is (re)written for exactly that state (the
+    trailing assistant turn stays -- replay drops it and re-runs the step) and
+    is left in place so the next start is a resume. The interrupt is re-raised,
+    so the process still exits with ``KeyboardInterrupt``.
+    """
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    _install_completion(monkeypatch, [(message, "")])
+    session_file = str(tmp_path / "session.json")
+    with (
+        patch.object(agent, "execute_tool", MagicMock(side_effect=KeyboardInterrupt())),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_agent("task", session_file=session_file)
+
+    assert "Aborted" in capsys.readouterr().out
+    assert os.path.exists(session_file)
+    with open(session_file, encoding="utf-8") as f:
+        state = json.load(f)
+    assert state["task"] == "task"
+    assert state["step"] == 0
+    assert state["messages"][-1]["role"] == "assistant"
+    assert state["messages"][-1]["tool_calls"]
+
+
+def test_ctrl_c_between_tool_calls_trims_partial_step(tmp_path, monkeypatch):
+    """A Ctrl-C between two tool calls trims the partial step from the checkpoint.
+
+    The first of two tool calls was answered and its result appended when the
+    interrupt landed; that state (an assistant turn with some calls answered
+    and others not) is invalid to send, so the checkpoint drops the step
+    entirely and the resume re-runs it from the assistant turn.
+    """
+    message = _message(
+        tool_calls=[_tool_call("c1", "run_shell"), _tool_call("c2", "read_file")]
+    )
+    _install_completion(monkeypatch, [(message, "")])
+    session_file = str(tmp_path / "session.json")
+    with (
+        patch.object(
+            agent, "execute_tool", MagicMock(side_effect=["ok", KeyboardInterrupt()])
+        ),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_agent("task", session_file=session_file)
+
+    with open(session_file, encoding="utf-8") as f:
+        state = json.load(f)
+    assert state["step"] == 0
+    # Trimmed back to just before the assistant turn: system + task only.
+    assert [m["role"] for m in state["messages"]] == ["system", "user"]
+
+
+def test_ctrl_c_after_completed_step_resumes_at_next_step(tmp_path, monkeypatch):
+    """A Ctrl-C right after a step's last tool result checkpoints the next step.
+
+    Step 0 completed (its last -- only -- tool result appended and checkpointed)
+    before the interrupt landed during the next completion request; the
+    checkpoint therefore resumes at step 1 with the step-complete conversation.
+    """
+    step0 = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    calls = {"n": 0}
+
+    def _fake(messages, reasoning_effort, console=None, model=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return step0, "", None
+        raise KeyboardInterrupt
+
+    session_file = str(tmp_path / "session.json")
+    with (
+        patch.object(agent, "_run_completion", _fake),
+        patch.object(agent, "execute_tool", MagicMock(return_value="ok")),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_agent("task", session_file=session_file)
+
+    with open(session_file, encoding="utf-8") as f:
+        state = json.load(f)
+    assert state["step"] == 1
+    assert [m["role"] for m in state["messages"]] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+    ]
+
+
+def test_ctrl_c_at_discovery_checkpoints_start_step(tmp_path, monkeypatch):
+    """A Ctrl-C before any step ran (e.g. during proxy discovery) still
+    checkpoints, so the next run resumes at step 1."""
+    calls = {"n": 0}
+
+    def _fake(messages, reasoning_effort, console=None, model=None):
+        calls["n"] += 1
+        raise KeyboardInterrupt
+
+    session_file = str(tmp_path / "session.json")
+    with (
+        patch.object(agent, "_run_completion", _fake),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_agent("task", session_file=session_file)
+
+    with open(session_file, encoding="utf-8") as f:
+        state = json.load(f)
+    assert state["step"] == 0
+    assert [m["role"] for m in state["messages"]] == ["system", "user"]
 
 
 # --------------------------------------------------------------------------- #

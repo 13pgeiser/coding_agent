@@ -203,7 +203,8 @@ What is logged:
   including tool errors and output discarded for exceeding `OUTPUT_MARGIN`;
 - per-step context usage;
 - every compaction decision (strategy scores, outcome) and every stop/abort
-  reason (max steps, uncompactable conversation, compaction failure).
+  reason (max steps, uncompactable conversation, compaction failure, the
+  graceful Ctrl-C abort).
 
 Exceptions and crashes are appended too, with their full tracebacks, to help
 future improvements and debugging sessions:
@@ -238,6 +239,16 @@ be picked up where it stopped, instead of restarting from scratch:
   resume continues at the next step). Nothing is checkpointed mid-step,
   because a state where an assistant turn has some of its tool calls
   answered and others not would be rejected by the proxy.
+- **Graceful Ctrl-C (in-loop abort).** A Ctrl-C mid-run is caught *inside the
+  loop* (`agent.py:run_agent`) instead of propagating raw: the loop logs a
+  clean abort message and (re)writes the checkpoint with the conversation as it
+  stands -- trimming it back to a replay-valid state when the signal lands
+  mid-step (between two tool calls, where some of an assistant turn's calls are
+  answered and others not -- a state the proxy would reject) -- so the next
+  start resumes exactly where the run stopped, even when the interrupt arrives
+  between a tool call and the checkpoint write that would otherwise cover it.
+  The interrupt is then re-raised, so the process still exits non-zero (the
+  cli's handler and the excepthook still record it).
 - **Replaying at startup.** If `session.json` exists when `run_agent` starts,
   the saved session is *replayed* -- the stored conversation becomes the
   message history handed to the model, and the loop restarts at the saved
@@ -248,8 +259,10 @@ be picked up where it stopped, instead of restarting from scratch:
   fresh.
 - **Cleanup.** A run that ends (final answer, the empty-turn reasoning
   fallback, max steps, or an uncompactable conversation) *removes* the file,
-  so the next run starts fresh. A crash or `KeyboardInterrupt` leaves it in
-  place, which is precisely what makes the next start a resume.
+  so the next run starts fresh. A crash leaves it in place, and a graceful
+  Ctrl-C abort (see above) re-writes it for the exact abort point before
+  leaving it in place too -- either way that is precisely what makes the next
+  start a resume.
 - The session file path is parameterisable: `run_agent(task, max_steps=None,
   session_file=None)` defaults `session_file` to `config.py:SESSION_FILE`
   (tests point it at a per-test temp file).
