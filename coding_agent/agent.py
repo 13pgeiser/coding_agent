@@ -48,7 +48,7 @@ import os
 import time
 from typing import cast
 
-from openai import APIError
+from openai import APIConnectionError, APIError
 from openai.types import CompletionUsage
 from openai.types.chat import ChatCompletionMessageParam
 from rich.console import Console
@@ -61,6 +61,7 @@ from rich.text import Text
 from . import logger, proxy, session
 from .compaction import CompactionResult, compact_conversation
 from .config import (
+    BASE_URL,
     COMPACT_MARGIN,
     MAX_EMPTY_TURNS,
     MAX_STEPS,
@@ -216,28 +217,54 @@ def run_agent(
     assistant_step = start_step
 
     try:
-        # Discover which model to ask for once, up front. When ``config.py:MODEL``
-        # is unset (the default) the proxy's first exposed model is used -- see
-        # ``coding_agent.proxy.resolve_model`` -- so the loop works against whatever
-        # proxy is running at ``base_url`` without a hardcoded name.
-        model = proxy.resolve_model()
-        console.print(f"[dim]Proxy[/dim] model: [b]{model}[/b]")
-        logger.log(f"resolved model: {model}")
+        # Discover the proxy's model, context window, and reasoning support once,
+        # up front. These calls hit the network, so if the proxy is not up (or a
+        # wedged proxy never answers) they fail with ``APIConnectionError`` --
+        # catch that and tell the operator what to bring up instead of dumping a
+        # raw SDK traceback.
+        try:
+            # When ``config.py:MODEL`` is unset (the default) the proxy's first
+            # exposed model is used -- see ``coding_agent.proxy.resolve_model`` --
+            # so the loop works against whatever proxy is running at ``base_url``
+            # without a hardcoded name.
+            model = proxy.resolve_model()
+            console.print(f"[dim]Proxy[/dim] model: [b]{model}[/b]")
+            logger.log(f"resolved model: {model}")
 
-        # Discover the proxy's context window (in tokens) once, up front, so the
-        # loop knows the model's budget without hard-coding it in config.py:MODEL.
-        max_context = proxy.resolve_max_context(model)
-        console.print(f"[dim]Proxy[/dim] context window: [b]{max_context} tokens[/b]")
-        logger.log(f"proxy context window: {max_context} tokens")
-
-        # Only send ``reasoning_effort`` when the model reports that it supports
-        # reasoning; sending it to a non-reasoning model is unsupported.
-        reasoning_effort = REASONING_EFFORT if proxy.supports_reasoning(model) else None
-        if reasoning_effort:
+            # Discover the proxy's context window (in tokens) once, up front, so
+            # the loop knows the model's budget without hard-coding it in
+            # config.py:MODEL.
+            max_context = proxy.resolve_max_context(model)
             console.print(
-                f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]"
+                f"[dim]Proxy[/dim] context window: [b]{max_context} tokens[/b]"
             )
-            logger.log(f"reasoning effort: {reasoning_effort}")
+            logger.log(f"proxy context window: {max_context} tokens")
+
+            # Only send ``reasoning_effort`` when the model reports that it
+            # supports reasoning; sending it to a non-reasoning model is
+            # unsupported.
+            reasoning_effort = (
+                REASONING_EFFORT if proxy.supports_reasoning(model) else None
+            )
+            if reasoning_effort:
+                console.print(
+                    f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]"
+                )
+                logger.log(f"reasoning effort: {reasoning_effort}")
+        except APIConnectionError as e:
+            # The proxy did not answer at all (not up, or a wedged proxy that
+            # accepted the connection and never sent anything). Tell the operator
+            # exactly what to bring up, then re-raise: the outer handler logs the
+            # crash and the process still exits non-zero.
+            console.print(
+                f"[red]Proxy not reachable at {BASE_URL}[/red] "
+                f"({e.__class__.__name__}: {e}). The agent needs an "
+                f"OpenAI-compatible server running there before it can start "
+                f"(e.g. vLLM / llama.cpp / text-generation-inference); bring one "
+                f"up and try again."
+            )
+            logger.log(f"proxy not reachable at {BASE_URL}: {e}")
+            raise
 
         # Count consecutive empty turns (reasoning with no content) so the loop
         # can give up retrying after ``MAX_EMPTY_TURNS`` and fall back to showing

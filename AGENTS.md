@@ -90,6 +90,15 @@ and reachable at `http://localhost:9931/v1` before `main.py` runs. There is no
 fallback endpoint and no config file to point elsewhere — the URL is hardcoded in
 `main.py` (`client = OpenAI(base_url=...)`). Bring up your own server there
 (e.g. an OpenAI-compatible server such as vLLM / llama.cpp / text-generation-inference).
+If the proxy is not up (or a wedged proxy accepts the connection and sends
+nothing), the startup discovery in `run_agent` catches the SDK's
+`APIConnectionError` and prints a clear `Proxy not reachable at
+http://localhost:9931/v1` message naming what to bring up before the run aborts,
+instead of dumping a raw SDK traceback. Every proxy request is also bounded
+explicitly (see *Robustness*): `config.py:TIMEOUT` (default `120` seconds per
+request phase) and `config.py:MAX_RETRIES` (default `1`), passed to `OpenAI(...)`
+— the SDK defaults (a 600 s read timeout, 2 retries) would let a wedged proxy
+cost ~10 minutes per step.
 
 ## Task / behavior
 
@@ -328,6 +337,21 @@ cleaned up deliberately:
 These are the same guarantees the agent loop needs so that each step starts from
 a clean process state and a slow or hanging command can never wedge the loop.
 
+**Proxy requests are bounded, and a missing proxy is a clear message, not a
+traceback.** A *wedged* proxy (one that accepts the connection and then sends
+nothing) is the loop's network equivalent of a hanging `run_shell`: with the SDK
+defaults the request would wait out a 600 s read timeout — plus two retries — so
+a single stuck step cost ~10 minutes of silent spinner. The client in
+`config.py` therefore passes an explicit `timeout=TIMEOUT` (default `120.0`
+seconds, applied to every request phase) and `max_retries=MAX_RETRIES` (default
+`1`), so a stuck request fails fast and the worst case per step is two attempts
+of 120 s instead of three of 600 s. And when the proxy is simply not up, the
+startup discovery calls in `run_agent` (model / context window / reasoning
+support) are wrapped in `try/except APIConnectionError`: the operator gets a
+clear `Proxy not reachable at http://localhost:9931/v1 …` line naming what to
+bring up, the failure is logged, and the exception is re-raised so the process
+still exits non-zero — no raw SDK traceback.
+
 **Malformed or truncated tool-call arguments never abort the run.** Models do
 emit invalid JSON in a tool call's `arguments`, and a response cut off mid-way
 (`finish_reason == "length"`, typically mid-arguments) leaves behind arguments
@@ -481,7 +505,7 @@ entry point that runs the agent on the task from `DEFAULT_PROMPT`
 ```
 coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
-├── config.py        # OpenAI client, base URL, model (auto-discoverable), margins, log + session files (proxy settings)
+├── config.py        # OpenAI client (explicit timeout + max_retries), base URL, model (auto-discoverable), margins, log + session files (proxy settings)
 ├── logger.py        # append-only log.txt logging: everything, uncapped, exceptions + tracebacks
 ├── proxy.py         # discover the proxy's context window / reasoning support / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)

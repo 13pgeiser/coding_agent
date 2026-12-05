@@ -97,6 +97,23 @@ COMPACT_MARGIN = 32768
 # result stays a small fraction of a typical context window.
 OUTPUT_MARGIN = 8192
 
+# Upper bound (seconds) on how long a single proxy request may block before it
+# fails, applied to every phase of the request (connect, read, write, pool).
+# The SDK default leaves ``read`` at 600 s, so a *wedged* proxy (accepts the
+# connection, then sends nothing) costs 10 minutes **per step** -- and with the
+# default retries even more -- while the loop just waits. Bounding it here in
+# one place means a stuck request fails fast and the loop can react. Set to 120
+# seconds: plenty for a slow local model to stream a step, short enough that a
+# wedged proxy cannot cost more than ~2 minutes per attempt.
+TIMEOUT = 120.0
+
+# How many times a *failed* proxy request is retried on top of the first
+# attempt. The SDK default is 2 (three total attempts); with a bounded timeout
+# a wedged proxy would then cost up to ~6 minutes per step. Retrying once keeps
+# a single transient failure recoverable while bounding the worst case to two
+# attempts (~4 minutes).
+MAX_RETRIES = 1
+
 # File (relative to the working directory) that every log entry is appended
 # to: session start, proxy discovery, every completion, full model reasoning
 # and content, every tool call (name + full arguments) and its full result,
@@ -116,4 +133,9 @@ LOG_FILE = "log.txt"
 # See ``coding_agent/session.py``.
 SESSION_FILE = "session.json"
 
-client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+client = OpenAI(
+    base_url=BASE_URL,
+    api_key=API_KEY,
+    timeout=TIMEOUT,
+    max_retries=MAX_RETRIES,
+)

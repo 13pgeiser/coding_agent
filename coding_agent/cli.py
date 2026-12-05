@@ -13,27 +13,7 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the user types the prompt interactively at
 # startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-Proxy client has a 600 s read timeout and no reachable-check
-
-`config.py:107` — `client = OpenAI(base_url=..., api_key=...)` leaves the SDK
-defaults, verified as `Timeout(connect=5.0, read=600, write=600, pool=600)`,
-`max_retries=2`. A wedged proxy (accepts the connection, sends nothing) costs
-10 minutes **per step**, and nothing in the loop budgets for it — the loop's
-"never looks stuck" spinner just spins for 10 minutes before an
-`APIConnectionError` aborts the run. And when the proxy is simply not up,
-startup discovery raises a raw SDK traceback instead of telling the operator
-what to bring up (AGENTS.md already calls this "the thing that breaks").
-
-*Fix.* Pass an explicit `timeout=` and `max_retries=` to `OpenAI(...)`
-(values from `config.py`). In `run_agent`, catch `APIConnectionError` around
-the discovery calls and print a clear "proxy not reachable at
-http://localhost:9931/v1" message before crashing.
-
-Please fix. You may have to put DEFAULT_PROMPT back to None to make
-all the tests pass. Update AGENTS.md if needed and commit when you're
-done.
-"""
+DEFAULT_PROMPT = None
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "

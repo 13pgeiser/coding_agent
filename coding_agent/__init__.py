@@ -10,13 +10,16 @@ Public API::
 from .agent import SYSTEM_PROMPT, run_agent
 from .cli import DEFAULT_PROMPT, main
 from .config import (
+    BASE_URL,
     COMPACT_MARGIN,
+    MAX_RETRIES,
     MAX_STEPS,
     MODEL,
     OUTPUT_MARGIN,
     REASONING_EFFORT,
     SESSION_FILE,
     SHELL_TIMEOUT,
+    TIMEOUT,
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
@@ -26,8 +29,10 @@ from .tokenizer import count_tokens, tokens_in_messages
 from .tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
 __all__ = [
+    "BASE_URL",
     "COMPACT_MARGIN",
     "DEFAULT_PROMPT",
+    "MAX_RETRIES",
     "MAX_STEPS",
     "MODEL",
     "OUTPUT_MARGIN",
@@ -35,6 +40,7 @@ __all__ = [
     "SESSION_FILE",
     "SHELL_TIMEOUT",
     "SYSTEM_PROMPT",
+    "TIMEOUT",
     "TOOLS",
     "TOOL_FUNCTIONS",
     "TOOL_OUTPUT_MAX_LINES",
