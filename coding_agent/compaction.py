@@ -84,8 +84,13 @@ def _trim_turns(
 
     The system prompt (first message) and the final user task (last message)
     are always kept, and the most recent turns are protected so a compaction
-    never trims away the context the model needs most. Returns the compacted
-    message list.
+    never trims away the context the model needs most. Turns are dropped
+    oldest-first until the payload actually fits within ``budget`` tokens --
+    the check is on token size, not a round number of turns, because token
+    size per turn is uneven. Returns the compacted message list; it fits the
+    budget unless the *protected* turns alone (head + tail) exceed it, in
+    which case nothing more can be dropped and the caller must treat the
+    conversation as uncompactable.
     """
     if len(messages) <= 1 or _token_count(messages) <= budget:
         return list(messages)
@@ -96,7 +101,7 @@ def _trim_turns(
     head = messages[0]
     tail = messages[-1:]
     middle = list(messages[1:-1])
-    while len(middle) > 1 and _token_count([head, *middle, *tail]) > budget:
+    while middle and _token_count([head, *middle, *tail]) > budget:
         middle.pop(0)
 
     return [head, *middle, *tail]
@@ -261,8 +266,16 @@ def compact_conversation(
     :func:`choose_strategy`), runs it to get a compacted list, and replaces the
     caller's list contents in place (so the loop keeps working with the same
     list object). Raises :class:`RuntimeError` if the chosen strategy fails
-    (e.g. summarization when the proxy cannot produce one), which the loop
-    treats as a non-fatal compaction failure.
+    (e.g. summarization when the proxy cannot produce one), or if the compaction
+    does not actually shrink the conversation -- checked both ways, since token
+    size per turn is uneven: it must drop at least one message and must not
+    grow the payload in tokens. The loop treats the failure as non-fatal.
+
+    A returned result is a *shrunken* conversation, but not necessarily one
+    within ``budget``: the strategy protects the most recent turn, so if that
+    turn alone exceeds the budget there is nothing left to drop. Callers that
+    need a provably within-budget payload must re-measure the result in tokens
+    after compaction and stop when it still does not fit.
     """
     original_tokens = _token_count(messages)
     original_count = len(messages)
@@ -293,12 +306,20 @@ def compact_conversation(
 
     # A compaction that does not shrink the conversation is not one -- it would
     # make things worse over subsequent turns, so raise and let the loop warn.
-    if result.kept_count >= original_count:
+    # The shrinkage is verified *in both* dimensions, because neither alone is
+    # proof: token size per turn is uneven, so a reduced message count does not
+    # prove a reduced payload (the payload can still exceed the budget -- the
+    # caller re-verifies that), and a summarization can replace several old
+    # turns with one summary of the same token size (a reduced message count,
+    # but no token savings -- the loop's budget re-check then stops the run).
+    tokens_after = _token_count(result.messages)
+    if result.kept_count >= original_count or tokens_after > original_tokens:
         raise RuntimeError("compaction did not reduce the conversation")
 
     messages[:] = result.messages
     logger.log(
         f"compaction done ({strategy}): dropped {result.dropped_tokens:,} tokens, "
-        f"kept {result.kept_count} message(s)"
+        f"kept {result.kept_count} message(s), {tokens_after:,} tokens remain "
+        f"(budget={budget:,})"
     )
     return result

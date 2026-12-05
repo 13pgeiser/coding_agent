@@ -13,28 +13,7 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the user types the prompt interactively at
 # startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-Compaction is *reported as successful* but may leave the conversation over budget — **High**
-`compact_conversation` (compaction.py) chooses a strategy, runs it, then asserts
-`result.kept_count >= original_count` raises. But `kept_count` counts
-**messages**, not tokens. With the `"trim"` strategy a round number of turns is
-dropped, but because token size per turn is uneven, the trimmed conversation can
-still exceed the budget — yet the function returns it as a success. The loop's
-`_maybe_compact` then treats this as a clean compaction and proceeds. The same
-round-number-returns-success problem appears in `agent.py`, where a count-based
-threshold (rather than a token-based one) can report success while the payload
-is still over budget.
-**Recommendation:** after compaction, verify the token size of the result is
-actually ≤ the budget and, if not, trim further (or raise) so a reported
-"successful" compaction is provably within budget. Consider asserting
-`tokens_after <= budget` instead of — or in addition to — a message-count
-threshold.
-
-
-Please fix. You may have to put DEFAULT_PROMPT back to None to make
-all the tests pass. Update AGENTS.md if needed and commit when you're
-done.
-"""
+DEFAULT_PROMPT = None
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "

@@ -225,23 +225,33 @@ def run_agent(
             # task going without overflowing the context window.
             _maybe_compact(console, messages, max_context, model=model)
 
+            # Verify the payload in *tokens* (not messages) after compaction:
+            # token size per turn is uneven, so a compaction's reduced message
+            # count is no proof that the payload now fits the budget. Re-measure
+            # here -- ``sent_tokens`` was taken *before* compaction and is stale
+            # once history was replaced -- so a reported "successful" compaction
+            # only lets the loop proceed when it is provably within budget.
             # Compaction can only drop the *older* turns -- the most recent turn
             # is protected -- so if a single recent turn (e.g. a very large tool
             # result) already exceeds the compaction budget, trimming keeps it
             # and the payload still overflows. The conversation therefore cannot
             # be compacted to fit, so stop here rather than sending a request
             # the proxy would reject for exceeding its context window.
+            sent_tokens = tokens_in_messages(messages)
             if sent_tokens > max_context - COMPACT_MARGIN:
                 logger.log(
-                    f"stopped: most recent turn is larger than the compaction "
-                    f"budget ({sent_tokens:,} / {max_context - COMPACT_MARGIN:,} "
-                    "tokens); the conversation cannot be compacted to fit"
+                    f"stopped: conversation still exceeds the compaction budget "
+                    f"after compaction ({sent_tokens:,} / "
+                    f"{max_context - COMPACT_MARGIN:,} tokens); the protected "
+                    "recent turn(s) alone are too large to drop, so the "
+                    "conversation cannot be compacted to fit"
                 )
                 console.print(
-                    f"[yellow]Stopped[/yellow]: The most recent turn is larger than "
-                    f"the compaction budget ({sent_tokens:,} / "
-                    f"{max_context - COMPACT_MARGIN:,} tokens); the conversation "
-                    "cannot be compacted to fit within the proxy's context window.",
+                    f"[yellow]Stopped[/yellow]: The conversation still exceeds "
+                    f"the compaction budget after compaction ({sent_tokens:,} / "
+                    f"{max_context - COMPACT_MARGIN:,} tokens); the protected "
+                    "recent turn(s) are too large to drop, so it cannot be "
+                    "compacted to fit within the proxy's context window.",
                     justify="center",
                 )
                 session.clear_session(session_file)
@@ -481,7 +491,13 @@ def _maybe_compact(
     fits, nothing happens; once it exceeds the budget the loop compacts (choosing
     the highest-success strategy) so the next step can run without overflowing
     the proxy's context window. Returns the :class:`CompactionResult`, or
-    ``None`` when no compaction was needed.
+    ``None`` when no compaction was needed (or could be attempted).
+
+    A returned result only proves the conversation *shrank* (in tokens); it may
+    still exceed the budget when the protected recent turn(s) alone are too
+    large to drop. The caller therefore re-measures the payload in tokens after
+    compaction and stops the run when it still does not fit, so the loop never
+    proceeds on a compaction it cannot verify is within budget.
     """
     if budget is None:
         budget = max_context - COMPACT_MARGIN

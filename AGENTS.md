@@ -344,10 +344,22 @@ spent it compacts (compressing older turns) before requesting the next step.
   - **`summarize`** — asks the model to write a prose summary of the older
     turns (highest-success when the proxy supports reasoning, since it preserves
     the most task intent).
-  - **`trim`** — deterministically drops the oldest turns (system prompt and
-    the most recent turns are always kept). Chosen when summarization is
-    unavailable, so compaction never fails just because the proxy lacks a
-    reasoning capability.
+  - **`trim`** — deterministically drops the oldest turns until the payload
+    actually fits within the budget (system prompt and the most recent turns
+    are always kept). Chosen when summarization is unavailable, so compaction
+    never fails just because the proxy lacks a reasoning capability.
+
+  **Success is verified in tokens, not messages.** A reported "successful"
+  compaction is provably a real reduction: `compact_conversation` raises
+  unless the strategy dropped at least one message *and* did not grow the
+  payload in tokens (token size per turn is uneven, so a reduced message count
+  alone is no proof of a reduced payload). And the loop re-measures the
+  payload with tiktoken *after* compaction: it proceeds to the next step only
+  when the compacted conversation is actually within `max_context -
+  COMPACT_MARGIN`. Compaction protects the most recent turn, so if that turn
+  alone (e.g. a very large tool result) exceeds the budget nothing more can be
+  dropped, the conversation cannot be compacted to fit, and the loop stops with
+  a clear message instead of sending a request the proxy would reject.
 
   The chosen strategy is reported on the console (e.g.
   `Proxy compacted (trim): dropped oldest turn(s)...`), and a failed compaction
