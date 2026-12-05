@@ -20,16 +20,15 @@ from coding_agent.agent import SYSTEM_PROMPT, run_agent
 
 # A plausible context window for the stubbed discovery in these tests.
 _STUB_CONTEXT = 262144
-# The configured model does not report reasoning support in these tests, so the
-# loop should not send ``reasoning_effort``.
-_STUB_REASONING = False
 
 
 @pytest.fixture(autouse=True)
 def stub_discovery(monkeypatch):
     """Prevent the loop from listing the proxy's models during agent tests."""
     monkeypatch.setattr(proxy, "resolve_max_context", lambda model=None: _STUB_CONTEXT)
-    monkeypatch.setattr(proxy, "supports_reasoning", lambda model=None: _STUB_REASONING)
+    monkeypatch.setattr(
+        proxy, "resolve_reasoning_effort", lambda model=None, preferred=None: None
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +52,11 @@ def test_reports_discovered_context_window(capsys, monkeypatch):
 
 def test_reasoning_effort_when_supported(capsys, monkeypatch):
     """``reasoning_effort: <effort>`` is reported only when supported."""
-    monkeypatch.setattr(proxy, "supports_reasoning", lambda model=None: True)
+    monkeypatch.setattr(
+        proxy,
+        "resolve_reasoning_effort",
+        lambda model=None, preferred=None: "medium",
+    )
     _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
     run_agent("task")
     out = capsys.readouterr().out

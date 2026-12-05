@@ -211,7 +211,7 @@ What is logged:
 
 - session start (working directory + full prompt) and session end/abort;
 - proxy discovery (exposed models, resolved model, context window, reasoning
-  support);
+  support, resolved reasoning effort);
 - every completion request (model, message count, `stream_options` state) and
   what the proxy reported back (usage, finish reason, `stream_options`
   fallback);
@@ -393,9 +393,11 @@ full. Tool *errors* (never large) pass through unbounded.
 ## Context window / compaction
 
 The loop talks to a proxy whose **context window** (in tokens) is discovered
-once up front via `coding_agent/proxy.py:resolve_max_context` (prefers the
-OpenAI-standard `context_window` field, then falls back to llama.cpp's
-`meta.n_ctx`; here the running proxy reports `n_ctx=262144`).
+once up front via `coding_agent/proxy.py:resolve_max_context`, which prefers
+the OpenAI-standard `context_window` field, then `max_model_len` (the field
+vLLM-style proxies expose), then falls back to llama.cpp's `meta.n_ctx`.
+(A model exposing none of them is a hard error, not a guessed default -- the
+budget must be the proxy's real one.)
 
 Token counts use [`tiktoken`](https://github.com/openai/tiktoken) — OpenAI's
 byte-level BPE tokenizer — via `coding_agent/tokenizer.py:count_tokens`, so the
@@ -489,12 +491,23 @@ for a specific one. In `config.py:MODEL`:
 
 The discovery functions in `coding_agent/proxy.py` honour this: `resolve_model`
 returns the configured model (or the first exposed one when `MODEL` is `None`),
-and `resolve_max_context` / `supports_reasoning` take the resolved model name so
-they all read off the *same* model. The loop calls each once, up front, and
-threads the name through `_run_completion` and compaction (so the summarization
-call in `coding_agent/compaction.py` uses the resolved model too). The resolved
-model name is printed to the console as a dim `[dim]Proxy[/dim]` status line up
-front, so you always see which model the loop locked onto.
+and `resolve_max_context` / `supports_reasoning` / `resolve_reasoning_effort`
+take the resolved model name so they all read off the *same* model. The loop
+calls each once, up front, and threads the name through `_run_completion` and
+compaction (so the summarization call in `coding_agent/compaction.py` uses the
+resolved model too). The resolved model name is printed to the console as a
+dim `[dim]Proxy[/dim]` status line up front, so you always see which model the
+loop locked onto.
+
+**Reasoning effort** is likewise discovered, not assumed. The loop sends
+`reasoning_effort` (from `config.py:REASONING_EFFORT`, default `"medium"`) only
+when the resolved model reports reasoning support -- a top-level
+`supports_reasoning` flag, or an advertised effort list such as vLLM-style
+`capabilities.reasoning_efforts` (an advertised list *is* the advertisement).
+When the proxy enumerates the efforts it accepts, the configured level is sent
+only if it is one of them: a model whose chat template rejects a level (e.g.
+one accepting only `xhigh/high/low/off`) fails *every* completion, so a
+non-accepted preference falls back to the model's strongest advertised effort.
 
 ## Structure
 
@@ -507,7 +520,7 @@ coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
 ├── config.py        # OpenAI client (explicit timeout + max_retries), base URL, model (auto-discoverable), margins, log + session files (proxy settings)
 ├── logger.py        # append-only log.txt logging: everything, uncapped, exceptions + tracebacks
-├── proxy.py         # discover the proxy's context window / reasoning support / model name
+├── proxy.py         # discover the proxy's context window / reasoning support & effort / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
 ├── compaction.py    # conversation compaction + strategy scoring (compact_conversation)
 ├── session.py       # session resuming: atomic JSON checkpoints (save_session/load_session/clear_session)

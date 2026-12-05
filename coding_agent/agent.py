@@ -240,14 +240,15 @@ def run_agent(
             )
             logger.log(f"proxy context window: {max_context} tokens")
 
-            # Only send ``reasoning_effort`` when the model reports that it
-            # supports reasoning; sending it to a non-reasoning model is
-            # unsupported.
-            reasoning_effort = (
-                REASONING_EFFORT if proxy.supports_reasoning(model) else None
-            )
-            # ugly workaround
-            reasoning_effort = 'high'
+            # Resolve the reasoning effort for this model: ``None`` when the
+            # model does not support reasoning (sending it then would be
+            # unsupported), and a level the model actually accepts -- the
+            # configured ``REASONING_EFFORT`` only when the proxy advertises
+            # it, otherwise the model's strongest advertised effort (see
+            # ``coding_agent.proxy.resolve_reasoning_effort``). Sending a level
+            # the model's chat template rejects fails *every* completion, so
+            # the effort must match what the proxy exposes.
+            reasoning_effort = proxy.resolve_reasoning_effort(model, REASONING_EFFORT)
             if reasoning_effort:
                 console.print(
                     f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]"

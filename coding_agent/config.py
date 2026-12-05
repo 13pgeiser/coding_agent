@@ -27,10 +27,14 @@ MODEL: str | None = None
 
 # Reasoning effort for models that expose it (e.g. OpenAI o-series / dedicated
 # reasoning models). Sent to the proxy only when the model reports that it
-# supports reasoning -- see ``coding_agent.proxy.supports_reasoning`` -- so that
-# non-reasoning models never receive an unsupported parameter. ``"medium"`` is a
-# balanced default between depth and speed.
-REASONING_EFFORT = "high"
+# supports reasoning and the level is one the proxy accepts -- see
+# ``coding_agent.proxy.resolve_reasoning_effort`` -- so that non-reasoning
+# models never receive an unsupported parameter, and a model whose chat
+# template rejects the level (e.g. one that only accepts xhigh/high/low/off)
+# does not fail every completion: a non-accepted preference falls back to the
+# model's strongest advertised effort. ``"medium"`` is a balanced default
+# between depth and speed.
+REASONING_EFFORT = "medium"
 
 # Upper bound on agent steps (one LLM round-trip + its tool executions each).
 # Bumped to 500 so long-horizon tasks can finish without being cut short.

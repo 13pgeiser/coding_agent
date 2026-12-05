@@ -77,12 +77,28 @@ def test_no_models_raises(monkeypatch):
         proxy.resolve_max_context()
 
 
-def test_missing_both_fields_raises(monkeypatch):
-    # A model with neither ``context_window`` nor ``meta`` is a hard error.
+def test_missing_all_fields_raises(monkeypatch):
+    # A model with no window metadata at all is a hard error.
     monkeypatch.setattr(proxy, "MODEL", "configured")
     _client([_model("configured")], monkeypatch)
     with pytest.raises(RuntimeError, match="neither"):
         proxy.resolve_max_context()
+
+
+def test_prefers_max_model_len_over_meta_n_ctx(monkeypatch):
+    # No ``context_window`` -> fall back to ``max_model_len`` (the field
+    # vLLM-style proxies expose) ahead of llama.cpp's ``meta.n_ctx``.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _model_ = _model("configured", max_model_len=196608, meta={"n_ctx": 999})
+    _client([_model_], monkeypatch)
+    assert proxy.resolve_max_context() == 196608
+
+
+def test_max_model_len_cast_to_int(monkeypatch):
+    # A string-valued ``max_model_len`` is coerced to int.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", max_model_len="8192")], monkeypatch)
+    assert proxy.resolve_max_context() == 8192
 
 
 def test_context_window_cast_to_int(monkeypatch):
@@ -177,3 +193,114 @@ class TestAutoDiscovery:
         _client([], monkeypatch)
         with pytest.raises(RuntimeError, match="no models"):
             proxy.resolve_model()
+
+
+# --------------------------------------------------------------------------- #
+# Reasoning effort (``proxy.resolve_reasoning_effort``)
+# --------------------------------------------------------------------------- #
+def test_reasoning_effort_none_when_unsupported(monkeypatch):
+    # The model does not advertise reasoning support -> no effort is sent.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", meta={"n_ctx": 4096})], monkeypatch)
+    assert proxy.resolve_reasoning_effort(preferred="medium") is None
+
+
+def test_reasoning_effort_preference_when_advertised(monkeypatch):
+    # The configured preference is among the advertised efforts -> used as-is.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _model_ = _model(
+        "configured",
+        supports_reasoning=True,
+        model_extra={
+            "capabilities": {
+                "reasoning": True,
+                "reasoning_efforts": ["low", "medium", "high"],
+            }
+        },
+    )
+    _client([_model_], monkeypatch)
+    assert proxy.resolve_reasoning_effort(preferred="medium") == "medium"
+
+
+def test_reasoning_effort_falls_back_to_strongest(monkeypatch):
+    # The preference is not advertised (the chat template would reject it) ->
+    # fall back to the strongest effort the proxy lists (the last entry).
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _model_ = _model(
+        "configured",
+        supports_reasoning=True,
+        model_extra={
+            "capabilities": {
+                "reasoning": True,
+                "reasoning_efforts": ["none", "minimal", "low", "high", "xhigh"],
+            }
+        },
+    )
+    _client([_model_], monkeypatch)
+    assert proxy.resolve_reasoning_effort(preferred="medium") == "xhigh"
+
+
+def test_reasoning_effort_fallback_skips_none(monkeypatch):
+    # A list ending in ``none`` never selects ``none`` as the fallback.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _model_ = _model(
+        "configured",
+        supports_reasoning=True,
+        model_extra={
+            "capabilities": {
+                "reasoning": True,
+                "reasoning_efforts": ["low", "high", "none"],
+            }
+        },
+    )
+    _client([_model_], monkeypatch)
+    assert proxy.resolve_reasoning_effort(preferred="medium") == "high"
+
+
+def test_reasoning_effort_passthrough_without_advertised_list(monkeypatch):
+    # Reasoning is supported but no effort list is advertised -> the
+    # preference passes through unchanged (nothing to check it against).
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", supports_reasoning=True)], monkeypatch)
+    assert proxy.resolve_reasoning_effort(preferred="medium") == "medium"
+
+
+def test_reasoning_effort_reads_named_model(monkeypatch):
+    # The named model's advertised list drives the resolution.
+    monkeypatch.setattr(proxy, "MODEL", "the-configured-one")
+    others = [_model("first", supports_reasoning=True)]
+    configured = _model(
+        "the-configured-one",
+        supports_reasoning=True,
+        model_extra={
+            "capabilities": {"reasoning": True, "reasoning_efforts": ["low", "high"]}
+        },
+    )
+    _client([*others, configured], monkeypatch)
+    assert proxy.resolve_reasoning_effort(configured.id, preferred="medium") == "high"
+
+
+def test_reasoning_effort_case_insensitive_match(monkeypatch):
+    # The preference matches an advertised effort ignoring case/whitespace.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _model_ = _model(
+        "configured",
+        supports_reasoning=True,
+        model_extra={
+            "capabilities": {"reasoning": True, "reasoning_efforts": ["Low", "HIGH"]}
+        },
+    )
+    _client([_model_], monkeypatch)
+    assert proxy.resolve_reasoning_effort(preferred=" HIGH ") == "HIGH"
+
+
+def test_reasoning_effort_from_meta_dict(monkeypatch):
+    # An advertised list under ``meta`` is honoured too.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _model_ = _model(
+        "configured",
+        supports_reasoning=True,
+        meta={"reasoning_efforts": ["low", "high"]},
+    )
+    _client([_model_], monkeypatch)
+    assert proxy.resolve_reasoning_effort(preferred="medium") == "high"
