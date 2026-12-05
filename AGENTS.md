@@ -71,11 +71,14 @@ Test layout:
 ```
 tests/
 ├── conftest.py         # shared fixtures (e.g. the tool-call builder)
-├── test_agent.py       # the tool-calling loop (stubbed client)
+├── test_agent.py       # the tool-calling loop (stubbed client), incl. the compaction it must survive
+├── test_compaction.py  # compaction: scoring, trim/summarize, and every proxy failure the fallback must survive
 ├── test_config_cli.py  # proxy config + CLI prompt assembly (incl. interactive prompt)
 ├── test_impl.py        # each tool implementation + shared helpers
 ├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
+├── test_proxy.py       # proxy discovery (context window, model, reasoning support / effort)
 ├── test_session.py     # session resuming (checkpoints, replay/resume, corrupt / mismatched files)
+├── test_tokenizer.py   # precise token counting
 └── test_tools.py       # execute_tool dispatch + tool schema shapes
 ```
 
@@ -229,7 +232,11 @@ future improvements and debugging sessions:
 - any exception a tool raises is logged (with its traceback) before it is
   normalised to the usual `Error executing {name}: ...` message;
 - a failed compaction is logged with its traceback before the loop warns and
-  continues;
+  continues, and a compaction *strategy* that failed on the way to a working
+  fallback is logged with its reason too (`compaction strategy 'summarize'
+  failed (CompactionError: the proxy could not summarize the older turns
+  (APIStatusError: ...)); falling back to the next candidate`), so the log shows
+  both what the proxy did and which strategy finally compacted the history;
 - an exception that escapes `run_agent` is logged with its traceback and then
   re-raised, so the process still exits non-zero;
 - `cli.py` installs a wrapper around `sys.excepthook`, so any *unhandled*
@@ -438,8 +445,10 @@ spent it compacts (compressing older turns) before requesting the next step.
   - **`trim`** — deterministically drops the oldest turns until the payload
     actually fits within the budget (the system prompt, the user task, and a
     replay-valid recent suffix are always kept). Chosen when summarization is
-    unavailable, so compaction never fails just because the proxy lacks a
-    reasoning capability.
+    unavailable, *and* used as the fallback whenever `summarize` fails, so
+    compaction never fails just because the proxy lacks a reasoning capability
+    or misbehaves during the summarization call. The scores live in
+    `compaction.py:STRATEGIES` / `score_strategy`.
 
   Both strategies protect a **replay-valid suffix**, not "the last message".
   Compaction runs at the start of a step, where the conversation always ends
@@ -455,6 +464,11 @@ spent it compacts (compressing older turns) before requesting the next step.
   write, every later resume replayed the same state and hit the same
   rejection — a deterministic crash loop.
 
+  **The strategies agree on what may be dropped.** Both build their output from
+  `compaction.py:_old_turns`, the single definition of the head (system prompt +
+  task), the droppable middle, and the replay-valid tail, so no strategy can
+  invent its own idea of what the proxy must still see.
+
   **Success is verified in tokens, not messages.** A reported "successful"
   compaction is provably a real reduction: `compact_conversation` raises
   unless the strategy dropped at least one message *and* did not grow the
@@ -467,6 +481,49 @@ spent it compacts (compressing older turns) before requesting the next step.
   result) exceeds the budget nothing more can be dropped, the conversation
   cannot be compacted to fit, and the loop stops with a clear message instead
   of sending a request the proxy would reject.
+
+  **A failed strategy is a fallback, never a dead run.** `summarize` is the only
+  strategy that talks to the proxy, and a local proxy fails in every way a local
+  proxy can: a 5xx, a connection reset, a timeout, a rejected parameter, a reply
+  with no `choices`, an empty or non-text reply, a reply that looks truncated.
+  None of that may abort the session, because `trim` — which needs no proxy at
+  all — was one step away from saving it:
+
+  - `_summarize_with_model` normalises **every** failure to
+    `compaction.CompactionError` (a `RuntimeError` subclass, so existing
+    `except RuntimeError` keeps working), chaining the original exception
+    (`raise ... from e`) so the log still shows what the proxy did. The reply is
+    read defensively (`_reply_text` / `_field` / `_text_of`): no `choices`, a
+    dict-shaped message, a raw-completion `text` field, a `bytes` content, a
+    `None` content — all become "no usable summary", never an `IndexError` or an
+    `AttributeError`.
+  - The summarization request is refused **before** it is sent when the older
+    turns do not fit inside the budget together with the summary prompt: a
+    request that overflows the context window would be rejected by the proxy
+    anyway, and that failure would throw away the most intent-preserving
+    strategy.
+  - `compact_conversation` walks the candidates in score order and catches
+    `Exception` — not just `RuntimeError` — around each one, so a strategy that
+    fails with *any* type (an SDK error, a bug, a proxy that answers something
+    unexpected) is scored as failed and the next candidate is tried. Only when
+    every candidate fails does an error reach the loop, and it names every
+    failure. The result records them too (`CompactionResult.failures`), and the
+    log shows them (`compaction done (trim, ...): ... (after fallback:
+    summarize: ...)`).
+  - Every candidate is **verified before it is committed**: it must drop at
+    least one message, must not grow the payload in tokens, must not orphan a
+    `tool` result (`_replay_valid`), and must report a self-consistent result.
+    The conversation is only rewritten once one of them passes, so a compaction
+    that cannot work leaves the history exactly as it was.
+  - `agent.py:_maybe_compact` then catches `Exception` (not only
+    `RuntimeError`) around `compact_conversation`: the failure — with its
+    traceback — is logged, a `Compaction warning: <Type>: <message>` line is
+    printed, and the loop continues. `KeyboardInterrupt` / `SystemExit` are
+    `BaseException` and are deliberately *not* swallowed, so the loop's Ctrl-C
+    handling still applies.
+  - The reasoning-support probe that runs right before compaction is a live proxy
+    call too, so a failing probe is logged and treated as "not supported"
+    (i.e. `trim`) instead of killing the run.
 
   The chosen strategy is reported on the console (e.g.
   `Proxy compacted (trim): dropped oldest turn(s)...`), and a failed compaction
@@ -522,7 +579,7 @@ coding_agent/
 ├── logger.py        # append-only log.txt logging: everything, uncapped, exceptions + tracebacks
 ├── proxy.py         # discover the proxy's context window / reasoning support & effort / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
-├── compaction.py    # conversation compaction + strategy scoring (compact_conversation)
+├── compaction.py    # conversation compaction + strategy scoring (compact_conversation, CompactionError)
 ├── session.py       # session resuming: atomic JSON checkpoints (save_session/load_session/clear_session)
 ├── agent.py         # the hand-rolled tool-calling loop (run_agent) + Rich console output
 └── tools/

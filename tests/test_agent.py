@@ -7,15 +7,19 @@ the loop never lists the proxy's models during these tests, and
 ``_run_completion`` is stubbed (via ``monkeypatch``) so the loop never streams.
 """
 
+import itertools
 import json
 import os
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx2 as httpx
+import openai
 import pytest
 from rich.console import Console
 
-from coding_agent import agent, proxy
+from coding_agent import agent, compaction, proxy
 from coding_agent.agent import SYSTEM_PROMPT, run_agent
 
 # A plausible context window for the stubbed discovery in these tests.
@@ -28,6 +32,22 @@ def stub_discovery(monkeypatch):
     monkeypatch.setattr(proxy, "resolve_max_context", lambda model=None: _STUB_CONTEXT)
     monkeypatch.setattr(
         proxy, "resolve_reasoning_effort", lambda model=None, preferred=None: None
+    )
+
+
+@pytest.fixture(autouse=True)
+def temp_session_file(monkeypatch):
+    """Keep the run's checkpoint out of the working tree.
+
+    ``run_agent`` resumes from ``agent.SESSION_FILE`` when it exists, so a run
+    that leaves one behind (a stubbed run that stops early) would otherwise be
+    replayed by the *next* test -- and a stale checkpoint from an earlier run of
+    the suite would change what these tests observe.
+    """
+    monkeypatch.setattr(
+        agent,
+        "SESSION_FILE",
+        os.path.join(tempfile.gettempdir(), "coding_agent_test_session.json"),
     )
 
 
@@ -115,43 +135,6 @@ def test_stops_after_max_steps(monkeypatch):
     with patch.object(agent, "execute_tool", exec_mock):
         run_agent("task", max_steps=5)
     assert exec_mock.call_count == 5
-
-
-def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
-    """A tool result too large to compact stops the loop rather than sending a
-    request that overflows the proxy's context window.
-
-    Compaction can only drop the *older* turns; when a single recent turn (here
-    a tool result larger than the compaction budget) alone exceeds the budget,
-    trimming cannot make the conversation fit. The loop must stop on the next
-    step instead of requesting a completion the proxy would reject.
-    """
-    from coding_agent.config import COMPACT_MARGIN
-
-    # A single tool result large enough, on its own, to exceed the compaction
-    # budget (~229k tokens); trimming cannot drop the recent turn, so the loop
-    # must stop rather than request a completion the proxy would reject.
-    huge_result = "word " * (COMPACT_MARGIN * 10)  # ~320k tokens, over budget
-
-    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
-    calls = {"n": 0}
-
-    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
-        # Only the first completion (which requests the tool call) is allowed;
-        # any further one would be the doomed request the fix must avoid.
-        if calls["n"] > 0:
-            raise AssertionError("doomed request after over-budget state")
-        calls["n"] += 1
-        return message, "", None
-
-    with (
-        patch.object(agent, "_run_completion", _fake),
-        patch.object(agent, "execute_tool", MagicMock(return_value=huge_result)),
-    ):
-        run_agent("task")
-
-    out = capsys.readouterr().out
-    assert "cannot be compacted" in out
 
 
 def test_defaults_to_configured_max_steps(monkeypatch):
@@ -260,7 +243,6 @@ def test_empty_turn_recovery_on_retry(capsys, monkeypatch):
     assert "Recovered answer" in out
 
 
-# --------------------------------------------------------------------------- #
 # Graceful Ctrl-C (in-loop abort)
 # --------------------------------------------------------------------------- #
 def test_ctrl_c_aborts_gracefully_and_rewrites_checkpoint(
@@ -378,7 +360,6 @@ def test_ctrl_c_at_discovery_checkpoints_start_step(tmp_path, monkeypatch):
     assert [m["role"] for m in state["messages"]] == ["system", "user"]
 
 
-# --------------------------------------------------------------------------- #
 # Per-step context display (panel footer)
 # --------------------------------------------------------------------------- #
 def test_context_line_uses_proxy_usage(capsys, monkeypatch):
@@ -663,7 +644,6 @@ def test_run_completion_hands_spinner_over_to_thinking_panel(monkeypatch):
     assert reasoning == "let me think"
 
 
-# --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
 def _message(tool_calls=None, content="All done."):
@@ -810,7 +790,6 @@ def test_run_completion_captures_stream_usage(monkeypatch):
     assert got is usage
 
 
-# --------------------------------------------------------------------------- #
 # Malformed / truncated tool-call arguments (must not crash the run)
 # --------------------------------------------------------------------------- #
 def test_malformed_tool_arguments_answered_with_error(monkeypatch, capsys):
@@ -906,3 +885,313 @@ def test_run_completion_records_finish_reason(monkeypatch):
         messages=[], reasoning_effort=None, console=Console(), model="m"
     )
     assert agent.last_finish_reason == "length"
+
+
+# --------------------------------------------------------------------------- #
+# Compaction: the loop, its budget, and the proxy failures it must survive.
+#
+# Compaction talks to the proxy (the ``summarize`` strategy) and rewrites the
+# conversation in place, so these tests cover both the *decision* (does the loop
+# compact at the right moment, and does the history stay valid to send) and the
+# *failure paths* (a 5xx / connection reset from the summarisation call, a reply
+# with no choices, a failing discovery probe, an exception of a type the fallback
+# never expected). A compaction failure must degrade to a warning -- never to a
+# dead run -- and the deterministic ``trim`` strategy (which needs no proxy) must
+# still get its chance.
+#
+# The tests drive the loop with an explicit ``budget`` (patched onto
+# ``_maybe_compact``) rather than by shrinking ``config.COMPACT_MARGIN``: the
+# margin is a *module-level import* in ``agent.py`` (patching ``config`` does not
+# reach it), and the real 32768-token margin needs a ~230k-token payload --
+# megabytes of tiktoken encoding -- before a conversation can spend it.
+# --------------------------------------------------------------------------- #
+# Well under the stubbed 262144-token window, so every strategy can reach a
+# conversation that fits it; a couple of tool results are enough to spend it.
+_STUB_BUDGET = 2_000
+
+# A tool result of ~1,500 tokens, with its assistant turn ~1,550: two of them
+# put the conversation over the budget above, and (because the user task rides
+# along in every compaction) a later conversation stays over it -- so trimming
+# has an older turn to drop on *every* compacted step.
+_BIG_TOOL_RESULT = "word " * 1_500
+
+
+def _patch_budget(monkeypatch) -> None:
+    """Force the loop's compaction budget to a testable size.
+
+    ``supports_reasoning`` is stubbed ``True`` so ``summarize`` (score 90) is the
+    chosen strategy -- i.e. the one that makes the live proxy call these tests
+    break. The context window is stubbed too: the *model name* is resolved per
+    compaction (to name the model the summary is asked of), and that resolution
+    is a live proxy call these tests must not make.
+    """
+    monkeypatch.setattr(proxy, "resolve_model", lambda model=None: "stub-model")
+    monkeypatch.setattr(proxy, "supports_reasoning", lambda model=None: True)
+    monkeypatch.setattr(
+        proxy, "resolve_reasoning_effort", lambda model=None, preferred=None: None
+    )
+    real_maybe_compact = agent._maybe_compact
+
+    def _with_budget(console, messages, max_context, model, **kwargs):
+        kwargs["budget"] = _STUB_BUDGET
+        return real_maybe_compact(console, messages, max_context, model, **kwargs)
+
+    monkeypatch.setattr(agent, "_maybe_compact", _with_budget)
+
+
+def _failing_client(exc: Exception):
+    """A stub client whose every completion call raises ``exc``."""
+
+    def create(**kwargs):
+        raise exc
+
+    return SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+
+
+def _no_choices_client():
+    """A stub client whose summarisation reply carries no choices at all."""
+    return SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **kw: SimpleNamespace(choices=[]))
+        )
+    )
+
+
+def _api_status_error() -> Exception:
+    """A realistic SDK error: the proxy answered 500.
+
+    ``x-should-retry: false`` keeps the SDK from retrying it, so the test does
+    not sleep on the retry backoff.
+    """
+    request = httpx.Request("POST", "http://localhost:9931/v1/chat/completions")
+    response = httpx.Response(500, request=request, headers={"x-should-retry": "false"})
+    return openai.APIStatusError("proxy exploded", response=response, body=None)
+
+
+def _connection_error() -> Exception:
+    """The other realistic SDK error: the proxy reset the connection."""
+    request = httpx.Request("POST", "http://localhost:9931/v1/chat/completions")
+    return openai.APIConnectionError(request=request)
+
+
+@pytest.fixture
+def record_history(monkeypatch):
+    """Drive the loop across steps, recording the conversation it sends.
+
+    Every stubbed completion asks for a ``run_shell`` call and every tool result
+    is large, so the conversation crosses the (stubbed) compaction budget after
+    the first step and stays over it -- the loop then compacts before every later
+    step until it reaches its (shrunk) step cap. The recorded history lets a test
+    assert what compaction actually did: the conversation is compacted *in
+    place*, so each recorded list is the live one.
+    """
+    _patch_budget(monkeypatch)
+    seen: list[list] = []
+    monkeypatch.setattr(agent, "MAX_STEPS", 4)
+
+    def _fake(*args, **kwargs):
+        # The loop calls ``_run_completion(console, messages, ...)`` positionally
+        # and other tests call it with keywords, so pick the history out by value.
+        messages = next(
+            a for a in (*args, *kwargs.values()) if isinstance(a, list) and a
+        )
+        seen.append(list(messages))
+        return _message(tool_calls=[_tool_call("c1", "run_shell")]), "", None
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    monkeypatch.setattr(agent, "execute_tool", lambda name, args: _BIG_TOOL_RESULT)
+    return seen
+
+
+def _replay_valid(messages) -> None:
+    """Every ``tool`` message must answer a call on a preceding assistant turn.
+
+    An OpenAI-compatible API rejects a ``tool`` message whose ``tool_call_id``
+    matches no earlier ``tool_calls`` entry -- which is what a compaction that
+    protected only ``messages[-1:]`` used to produce.
+    """
+    open_ids: set[str] = set()
+    for m in messages:
+        if m.get("role") == "assistant":
+            open_ids.update(c["id"] for c in m.get("tool_calls") or [])
+        elif m.get("role") == "tool":
+            assert m["tool_call_id"] in open_ids, f"orphaned tool result: {m!r}"
+
+
+def _shrank(seen: list[list]) -> bool:
+    """True when the history the loop sent got shorter at some point.
+
+    Compaction mutates the conversation *in place*, so a step that triggers it
+    records the pre-compaction history and the next step records the shrunken
+    one; comparing every consecutive pair also covers the case where a step
+    compacts and the run then ends.
+    """
+    return any(len(a) < len(b) for a, b in itertools.pairwise(seen))
+
+
+def _install_summary(monkeypatch, summary: str) -> None:
+    """Stub the summarisation call so it returns ``summary``.
+
+    Accepts (and ignores) any extra keyword arguments, so the strategy can pass
+    the compaction budget along without the stub having to know about it.
+    """
+    monkeypatch.setattr(
+        compaction, "_summarize_with_model", lambda old, prompt, **kwargs: summary
+    )
+
+
+def test_compacts_once_the_budget_is_spent(monkeypatch, capsys, record_history):
+    """Over-budget history is compacted before the next step, not sent as-is."""
+    _install_summary(monkeypatch, "The agent ran a shell command and read its output.")
+
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "compacted (summarize)" in out
+    # The summarisation replaced the older turn with the summary, the user task
+    # survived verbatim, and the history the loop went on to send is shorter
+    # than the one it was compacted from -- still valid to send.
+    assert "The agent ran a shell command and read its output." in {
+        m.get("content") for m in record_history[-1]
+    }
+    assert any(
+        m.get("role") == "user" and m.get("content") == "task"
+        for m in record_history[-1]
+    )
+    assert _shrank(record_history)
+    _replay_valid(record_history[-1])
+
+
+def test_summarize_proxy_failure_falls_back_to_trim(
+    monkeypatch, capsys, record_history
+):
+    """A 5xx from the summarisation call is a strategy failure, not a crash.
+
+    The exception used to escape ``_maybe_compact`` (only ``RuntimeError`` was
+    caught) into ``run_agent``'s ``except Exception``, killing the run -- even
+    though ``trim``, which needs no proxy, would have compacted the history.
+    """
+    monkeypatch.setattr(agent, "client", _failing_client(_api_status_error()))
+    monkeypatch.setattr(compaction.config, "client", agent.client)
+
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "compacted (trim)" in out
+    assert _shrank(record_history)
+    _replay_valid(record_history[-1])
+
+
+def test_summarize_connection_reset_falls_back_to_trim(
+    monkeypatch, capsys, record_history
+):
+    """A connection reset (the other transient proxy failure) behaves the same."""
+    monkeypatch.setattr(agent, "client", _failing_client(_connection_error()))
+    monkeypatch.setattr(compaction.config, "client", agent.client)
+
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "compacted (trim)" in out
+    assert _shrank(record_history)
+    _replay_valid(record_history[-1])
+
+
+def test_empty_choices_response_falls_back_to_trim(monkeypatch, capsys, record_history):
+    """A reply with no choices must not raise ``IndexError`` out of the loop.
+
+    ``response.choices[0]`` on an empty ``choices`` used to escape as an
+    ``IndexError`` -- past the fallback -- and abort the run.
+    """
+    monkeypatch.setattr(agent, "client", _no_choices_client())
+    monkeypatch.setattr(compaction.config, "client", agent.client)
+
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "compacted (trim)" in out
+    assert _shrank(record_history)
+    _replay_valid(record_history[-1])
+
+
+def test_unexpected_compaction_exception_is_not_fatal(
+    monkeypatch, capsys, record_history
+):
+    """A compaction failure of *any* type is a warning, never an abort.
+
+    ``compact_conversation`` is made to raise a plain ``KeyError`` -- a type the
+    loop's fallback did not catch before -- so the loop must degrade to the
+    documented "warn rather than abort" and keep running.
+    """
+
+    def _boom(*args, **kwargs):
+        raise KeyError("a proxy replied with something unexpected")
+
+    monkeypatch.setattr(agent, "compact_conversation", _boom)
+
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "Compaction warning" in out
+    assert "KeyError" in out
+
+
+def test_reasoning_probe_failure_falls_back_to_trim(
+    monkeypatch, capsys, record_history
+):
+    """A failing reasoning-support probe means ``trim``, not a dead run.
+
+    The probe is a live proxy call made right before compaction; a proxy that
+    answers it with an error must not take the session down with it.
+    """
+
+    def _boom(model=None):
+        raise _connection_error()
+
+    monkeypatch.setattr(proxy, "supports_reasoning", _boom)
+
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "compacted (trim)" in out
+    assert _shrank(record_history)
+    _replay_valid(record_history[-1])
+
+
+def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
+    """A tool result too large to compact stops the loop rather than sending a
+    request that overflows the proxy's context window.
+
+    Compaction can only drop the *older* turns; when a single recent turn (here
+    a tool result larger than the compaction budget) alone exceeds the budget,
+    trimming cannot make the conversation fit. The loop must stop on the next
+    step instead of requesting a completion the proxy would reject.
+    """
+    from coding_agent.config import COMPACT_MARGIN
+
+    # A single tool result large enough, on its own, to exceed the compaction
+    # budget (~229k tokens); trimming cannot drop the recent turn, so the loop
+    # must stop rather than request a completion the proxy would reject.
+    huge_result = "word " * (COMPACT_MARGIN * 10)  # ~320k tokens, over budget
+
+    message = _message(tool_calls=[_tool_call("c1", "run_shell")])
+    calls = {"n": 0}
+
+    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+        # Only the first completion (which requests the tool call) is allowed;
+        # any further one would be the doomed request the fix must avoid.
+        if calls["n"] > 0:
+            raise AssertionError("doomed request after over-budget state")
+        calls["n"] += 1
+        return message, "", None
+
+    with (
+        patch.object(agent, "_run_completion", _fake),
+        patch.object(agent, "execute_tool", MagicMock(return_value=huge_result)),
+    ):
+        run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "cannot be compacted" in out

@@ -284,11 +284,19 @@ def run_agent(
                 f"({sent_tokens:,} tokens of conversation sent)"
             )
 
+            # One number for "how much of the context window is left for the
+            # conversation", shared by the compaction below and the check after
+            # it: the two used to compute it separately, so a change to the
+            # margin reached one and not the other and the loop could quietly
+            # stop protecting the budget. ``_maybe_compact`` derives the same
+            # value itself, so both always agree.
+            budget = max_context - COMPACT_MARGIN
+
             # Before requesting the next step, make sure the conversation still
             # fits within the proxy's context budget. Once the budget is spent,
             # compact (compressing the older turns) so the model can keep the
             # task going without overflowing the context window.
-            _maybe_compact(console, messages, max_context, model=model)
+            _maybe_compact(console, messages, max_context, model=model, budget=budget)
 
             # Verify the payload in *tokens* (not messages) after compaction:
             # token size per turn is uneven, so a compaction's reduced message
@@ -299,25 +307,24 @@ def run_agent(
             # Compaction can only drop the *older* turns -- the replay-valid
             # recent suffix is protected -- so if a single recent turn (e.g. a
             # very large tool result) already exceeds the compaction budget,
-            # trimming keeps it
-            # and the payload still overflows. The conversation therefore cannot
-            # be compacted to fit, so stop here rather than sending a request
-            # the proxy would reject for exceeding its context window.
+            # trimming keeps it and the payload still overflows. The conversation
+            # therefore cannot be compacted to fit, so stop here rather than
+            # sending a request the proxy would reject for exceeding its context
+            # window.
             sent_tokens = tokens_in_messages(messages)
-            if sent_tokens > max_context - COMPACT_MARGIN:
+            if sent_tokens > budget:
                 logger.log(
                     f"stopped: conversation still exceeds the compaction budget "
-                    f"after compaction ({sent_tokens:,} / "
-                    f"{max_context - COMPACT_MARGIN:,} tokens); the protected "
-                    "recent turn(s) alone are too large to drop, so the "
+                    f"after compaction ({sent_tokens:,} / {budget:,} tokens); the "
+                    "protected recent turn(s) alone are too large to drop, so the "
                     "conversation cannot be compacted to fit"
                 )
                 console.print(
                     f"[yellow]Stopped[/yellow]: The conversation still exceeds "
                     f"the compaction budget after compaction ({sent_tokens:,} / "
-                    f"{max_context - COMPACT_MARGIN:,} tokens); the protected "
-                    "recent turn(s) are too large to drop, so it cannot be "
-                    "compacted to fit within the proxy's context window.",
+                    f"{budget:,} tokens); the protected recent turn(s) are too "
+                    "large to drop, so it cannot be compacted to fit within the "
+                    "proxy's context window.",
                     justify="center",
                 )
                 session.clear_session(session_file)
@@ -737,9 +744,22 @@ def _maybe_compact(
 
     The budget is ``max_context - COMPACT_MARGIN`` tokens. While the conversation
     fits, nothing happens; once it exceeds the budget the loop compacts (choosing
-    the highest-success strategy) so the next step can run without overflowing
-    the proxy's context window. Returns the :class:`CompactionResult`, or
-    ``None`` when no compaction was needed (or could be attempted).
+    the highest-success strategy, and falling back to the deterministic one when
+    the best one fails) so the next step can run without overflowing the proxy's
+    context window. Returns the :class:`CompactionResult`, or ``None`` when no
+    compaction was needed (or could be attempted).
+
+    **A failed compaction is never fatal.** ``compact_conversation`` normalises
+    every strategy failure to ``CompactionError`` (a ``RuntimeError``; see
+    ``coding_agent.compaction``) and falls back from a strategy that fails to the
+    deterministic one, but the catch here is deliberately ``except Exception``:
+    a compaction runs arbitrary code against a *local* proxy whose behaviour this
+    loop cannot trust (an SDK error it does not wrap, a malformed reply, an
+    ``AttributeError`` from a proxy that answers something unexpected). Letting
+    anything else escape would abort the whole run here, even though the
+    deterministic ``trim`` strategy -- which needs no proxy at all -- was one
+    step away from saving it. So *any* exception becomes a warning: the failure
+    (with its traceback) is logged, the operator is told, and the run continues.
 
     A returned result only proves the conversation *shrank* (in tokens); it may
     still exceed the budget when the protected recent turn(s) alone are too
@@ -770,8 +790,19 @@ def _maybe_compact(
 
     # Probe the proxy's reasoning support (once per compaction) to score the
     # compaction strategy; summarization is only viable when it is supported.
+    # The probe is a live proxy call like any other, so a proxy that misbehaves
+    # here (a 5xx, a connection reset) must not kill the run either: without a
+    # probe the safe default is "not supported", i.e. the deterministic trim
+    # strategy.
     if supported is None:
-        supported = proxy.supports_reasoning(model)
+        try:
+            supported = proxy.supports_reasoning(model)
+        except Exception as e:  # noqa: BLE001 - any proxy failure means trim
+            logger.log(
+                f"reasoning support could not be probed ({e.__class__.__name__}: "
+                f"{e}); assuming unsupported and using the trim strategy"
+            )
+            supported = False
 
     try:
         result = compact_conversation(
@@ -780,11 +811,19 @@ def _maybe_compact(
             max_context=max_context,
             supported=supported,
         )
-    except RuntimeError as e:
+    except Exception as e:  # noqa: BLE001 - compaction talks to a proxy we cannot trust
         # A failed compaction is non-fatal: warn the model rather than abort.
         # The failure (with its traceback) is logged for later debugging.
+        # ``Exception`` (not just ``RuntimeError``): compaction talks to a proxy
+        # this loop cannot trust, so an unexpected exception type must degrade
+        # to a warning too -- exactly like the strategy failure it replaces.
+        # ``KeyboardInterrupt`` / ``SystemExit`` are ``BaseException`` and are
+        # deliberately *not* swallowed: the loop's Ctrl-C handling still applies.
         logger.log_exception(f"compaction failed: {e!s}")
-        console.print(f"[yellow]Compaction warning[/yellow]: {e}", style="yellow")
+        console.print(
+            f"[yellow]Compaction warning[/yellow]: {e.__class__.__name__}: {e}",
+            style="yellow",
+        )
         return None
 
     logger.log(
