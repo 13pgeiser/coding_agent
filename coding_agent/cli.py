@@ -13,7 +13,28 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the user types the prompt interactively at
 # startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+`run_shell` silently returns empty output on binary stdout
+
+`_run_shell` uses `text=True`. Verified that `communicate()` on binary output
+raises `UnicodeDecodeError` ('utf-8' codec can't decode byte 0xff...). In
+`_communicate_with_watchdog` the worker only catches `TimeoutExpired`
+(`impl.py:115–125`), so the decode error dies **inside the daemon thread**:
+a raw traceback is printed to the agent's stderr, `captured` stays `["", ""]`,
+the main thread sees a dead worker, and the tool happily reports
+`STDOUT:\n\nSTDERR:\n` — the command appears to have succeeded with no output
+and the error is swallowed. Any `cat`/`xxd`/build output touching non-UTF-8
+bytes is affected.
+
+*Fix.* Use `encoding="utf-8", errors="replace"` (the same permissive family
+already used by `_grep` at `impl.py:301`) instead of `text=True`; or catch
+`Exception` in the worker and surface the failure.
+
+Please fix. You may have to put DEFAULT_PROMPT back to None to make
+all the tests pass. Update AGENTS.md if needed and commit when you're
+done.
+
+"""
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
