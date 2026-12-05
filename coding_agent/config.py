@@ -48,6 +48,17 @@ TOOL_OUTPUT_MAX_LINES = 50
 # whole process tree it started is terminated and a clear error is returned.
 SHELL_TIMEOUT = 120
 
+# Grace period (seconds) for the *bounded* waits the run_shell watchdog does
+# after it has killed the command's process group: the post-kill join of the
+# capture worker thread and the final wait for the child to exit. They are
+# bounded because the kill is not absolute -- a grandchild that escaped the
+# process group (double-fork, setsid, nohup/disown) can still hold the
+# inherited pipe fds so `communicate` never sees EOF, and a direct child stuck
+# in uninterruptible sleep (D state, e.g. blocked on NFS) cannot be SIGKILLed.
+# In both cases the watchdog abandons the worker / treats the process as gone
+# (logging it) rather than letting the agent hang forever.
+SHELL_KILL_GRACE = 5
+
 # Upper bound on consecutive *empty* assistant turns (reasoning with no
 # content) the loop will retry before giving up. The loop treats a turn as the
 # final answer only when it carries text; a turn that streams only reasoning and

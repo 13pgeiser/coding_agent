@@ -18,7 +18,7 @@ from contextlib import suppress
 from typing import Any
 
 from .. import logger
-from ..config import OUTPUT_MARGIN, SHELL_TIMEOUT
+from ..config import OUTPUT_MARGIN, SHELL_KILL_GRACE, SHELL_TIMEOUT
 from ..tokenizer import count_tokens
 
 # Matches a unified-diff hunk header, e.g. ``@@ -1,3 +1,4 @@``.
@@ -101,7 +101,12 @@ def _communicate_with_watchdog(
     process group *immediately*, so the command cannot keep running a single
     moment past the cap even if it is buffering output or ``communicate`` is
     otherwise slow to observe the process dying; only then does it join the
-    worker (unblocking the capture).
+    worker -- with a *bounded* wait -- to unblock the capture. The kill is not
+    absolute: a grandchild that escaped the process group (double-fork, setsid,
+    ``nohup ... &``, ``disown``) can still hold the inherited pipe fds, so
+    ``communicate`` may never see EOF. In that case the worker is abandoned
+    (it is a daemon thread) and the partial capture is returned with
+    ``timed_out=True``, so a hanging command can never wedge the agent loop.
 
     ``communicate`` raises :class:`subprocess.TimeoutExpired` on the deadline,
     carrying whatever stdout/stderr was captured so far in its ``.stdout`` /
@@ -156,7 +161,19 @@ def _communicate_with_watchdog(
         # Past the deadline: kill the process group the instant the wall-clock
         # limit is hit, then release the worker's hold on the pipes.
         _kill_process_group(proc)
-        worker.join()
+        # Bound the post-kill join: if an escaped grandchild still holds the
+        # inherited pipe fds, ``communicate`` never sees EOF and the worker
+        # would block forever, wedging the agent. The worker is a daemon
+        # thread, so abandoning it is safe; return the partial capture and let
+        # the loop move on with ``timed_out=True``.
+        worker.join(timeout=SHELL_KILL_GRACE)
+        if worker.is_alive():
+            logger.log(
+                f"run_shell: capture worker still alive {SHELL_KILL_GRACE}s "
+                "after the process group was killed (a process outside the "
+                "group is likely still holding the inherited pipe fds); "
+                "abandoning the daemon worker and returning the partial capture"
+            )
         if worker_error:
             raise worker_error[0]
         return captured[0], captured[1], True
@@ -173,6 +190,11 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
     if it does not exit quickly, so even a shell ignoring ``SIGTERM`` and any
     uncooperative children are guaranteed to stop -- ensuring no process from
     this step survives into the next one.
+
+    Every wait is bounded: a direct child stuck in uninterruptible sleep
+    (D state, e.g. blocked on NFS) cannot be SIGKILLed, so ``proc.wait`` would
+    otherwise hang forever. If the child is still alive after SIGKILL plus the
+    grace period it is logged and treated as gone-for-our-purposes.
     """
     pgid = os.getpgid(proc.pid)
     for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -190,7 +212,19 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
     # Final safety net in case the group was not ours to signal.
     with suppress(ProcessLookupError):
         proc.kill()
-    proc.wait()
+    try:
+        proc.wait(timeout=SHELL_KILL_GRACE)
+    except subprocess.TimeoutExpired:
+        # Still alive after SIGKILL + grace: e.g. a child stuck in
+        # uninterruptible sleep (D state, e.g. blocked on NFS) that the kernel
+        # cannot kill. It has received the signal and we can do nothing more,
+        # so treat it as gone-for-our-purposes (and log it) instead of
+        # letting the agent hang on an unbounded wait.
+        logger.log(
+            f"run_shell: process {proc.pid} still alive after SIGKILL + "
+            f"{SHELL_KILL_GRACE}s grace period (likely stuck in "
+            "uninterruptible sleep); treating it as gone for our purposes"
+        )
 
 
 def _write_file(args: dict[str, Any]) -> str:

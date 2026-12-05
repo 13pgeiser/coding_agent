@@ -301,6 +301,18 @@ cleaned up deliberately:
   for the group to exit before returning, guaranteeing that no leftover process
   from a timed-out command survives into the next step. This is what stops a
   runaway `sleep`/`curl | ...` pipeline from hanging the agent forever.
+- **Every wait *after* the kill is bounded too.** Killing the *process group*
+  does not cover every escape hatch: a grandchild that left the group (double-
+  fork, `setsid`, `nohup ... &`, `disown`) while still holding the inherited
+  pipe fds means `communicate()` never sees EOF; and a direct child stuck in
+  uninterruptible sleep (D state, e.g. blocked on NFS) cannot be SIGKILLed at
+  all. So the post-kill waits have hard bounds set by
+  `config.py:SHELL_KILL_GRACE` (default `5` seconds): `worker.join(timeout=...)`
+  after the deadline abandons the daemon capture worker if it is still alive and
+  returns the partial capture with `timed_out=True`, and `proc.wait(timeout=...)`
+  in `_kill_process_group` treats a child still alive after SIGKILL + grace as
+  gone-for-our-purposes (logging it) instead of hanging. A hanging command can
+  therefore never wedge the agent loop past the bound.
 - **Binary output is decoded, never fatal.** `run_shell` decodes stdout/stderr
   as UTF-8 with `errors="replace"` (the same permissive family `_grep` uses)
   instead of `text=True`, whose default strict decoding raises
