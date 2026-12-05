@@ -7,8 +7,12 @@ Output is rendered with the ``rich`` library so the three kinds of console
 output are visually distinct -- the model's *reasoning* (its "thinking"), each
 tool *call/result* as a step, and the final *answer* to the user:
 
-* **Reasoning** streams live, inline, dimmed, so it reads as a private stream
-  of thought rather than output.
+* **Reasoning** is shown in its own **titled panel** (``Thinking``), dimmed,
+  so it reads as a private stream of thought that is *clearly separated* from
+  tool output. Rendering it inline would let the model's thoughts bleed into
+  the tool-output panel -- the very blur the docs warn against -- so the loop
+  collects a step's reasoning while it streams in and prints it as a distinct
+  panel *before* the tool call, so "thinking" never blurs with "tool output".
 * **Steps** are grouped with ``rich`` horizontal rules and every tool call /
   result is wrapped in a ``rich`` panel with a coloured title, so the command
   output is obvious at a glance. The call line shows the JSON arguments in
@@ -271,6 +275,18 @@ def run_agent(
                     logger.log(f"step {step + 1} final answer:\n{message['content']}")
                     session.clear_session(session_file)
                     logger.log(f"session finished; removed {session_file}")
+                    # The step's reasoning is shown as its own panel just
+                    # above the answer, keeping it visually separate.
+                    if reasoning:
+                        console.print()
+                        console.print(
+                            Panel(
+                                reasoning,
+                                title="[b]Thinking[/b]",
+                                title_align="left",
+                                style="bold blue",
+                            )
+                        )
                     console.print()
                     console.print(
                         Panel(
@@ -319,6 +335,23 @@ def run_agent(
                 return
 
             empty_turns = 0
+
+            # Render the step's reasoning as its own panel *before* the tool
+            # output, so "thinking" is clearly separated from "tool output"
+            # rather than bleeding into the tool-output panel. The reasoning was
+            # collected (not shown live) during streaming -- see
+            # ``_run_completion`` -- specifically so it can be presented as a
+            # single, self-contained block here.
+            if reasoning:
+                console.print()
+                console.print(
+                    Panel(
+                        reasoning,
+                        title="[b]Thinking[/b]",
+                        title_align="left",
+                        style="bold blue",
+                    )
+                )
 
             # Execute every tool the model requested.
             # This agent only supports function tools; a custom tool call
@@ -527,16 +560,22 @@ def _run_completion(
 ) -> tuple[AssistantMessage, str, CompletionUsage | None]:
     """Run one streamed completion and return ``(message, reasoning, usage)``.
 
-    Streams the response so the model's reasoning can be shown live. Reasoning
-    fragments are printed live as they arrive (inline, dimmed, so they read as
-    a private stream of thought): proxies differ in convention, so both are
-    checked -- OpenAI o-series expose ``delta.reasoning`` while
-    llama.cpp proxies surface each fragment under
+    Streams the response so the model's reasoning can be shown after it is
+    produced. Reasoning fragments are collected (not printed) as they arrive, so
+    the loop can render them as a single, self-contained block. Proxies differ
+    in convention, so both are checked -- OpenAI o-series expose
+    ``delta.reasoning`` while llama.cpp proxies surface each fragment under
     ``delta.model_extra["reasoning_content"]``. Content and function tool calls
     are accumulated and returned in a normalised assistant message ready to
     append to ``messages``. The returned ``reasoning`` is the concatenation of
-    all fragments; callers that want to show it may reuse it, but the live
-    display is the primary path so it is never printed twice.
+    all fragments; the caller renders it as its own titled panel, clearly
+    separated from tool output (see ``_run_agent``'s step loop).
+
+    Rendering reasoning inline, as it streams, is deliberately avoided: the
+    model thinks *before* it calls a tool, so inline reasoning would bleed into
+    the tool-output panel -- the exact blur this loop's design warns against.
+    Showing it as a distinct panel before the tool call keeps "thinking" and
+    "tool output" visually separate.
 
     ``usage`` is the proxy-reported :class:`CompletionUsage` from the final
     stream chunk (requested via ``stream_options: {"include_usage": true}``),
@@ -615,7 +654,6 @@ def _run_completion(
                 reasoning = extra.get("reasoning_content")
             if reasoning:
                 reasoning_parts.append(reasoning)
-                console.print(reasoning, end="", style="italic dim")
 
             content = getattr(delta, "content", None)
             if content:
@@ -645,9 +683,6 @@ def _run_completion(
             f"{getattr(usage, 'total_tokens', None)}"
         )
     logger.log(f"completion finished: finish_reason={finish_reason!r}")
-
-    if reasoning_parts:
-        console.print()  # newline after the live reasoning stream
 
     tool_call_list = [
         {

@@ -134,10 +134,18 @@ The loop (`coding_agent/agent.py`) renders with the
 console output are visually distinct, and so a tool's *command output* and the
 model's *reasoning* never blur together:
 
-- **Reasoning** streams **inline and dimmed** (`style="italic dim"`) as it is
-  produced, on its own line, so it reads as a private stream of thought rather
-  than output. It is never double-printed (the live display is the primary
-  path).
+- **Reasoning** is shown in its own **titled panel** (``Thinking``), dimmed, so
+  it reads as a private stream of thought that is *clearly separated* from tool
+  output. It is **not** rendered inline: the model thinks *before* it calls a
+  tool, so inline reasoning would stream in *before* the tool-output panel and
+  bleed into it -- the exact blur this loop's design warns against. Instead the
+  loop collects a step's reasoning as it streams (without printing it) and
+  renders the whole thing as a single, self-contained panel *before* the tool
+  call, so "thinking" is always visually distinct from "tool output". It is
+  never double-printed. Reasoning fragments are handled under both conventions
+  -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies
+  (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` --
+  so this works either way.
 - **Steps** are grouped with a `Coding Agent` horizontal rule and a per-step
   call line (`Step N Calling tool(args)`); every tool call and its result is
   wrapped in a coloured **panel** with a title (`Step N · tool output`), and the
