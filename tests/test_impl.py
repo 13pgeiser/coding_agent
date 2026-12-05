@@ -398,6 +398,26 @@ class TestRunShell:
         out = _run_shell({"command": "echo error 1>&2"})
         assert "error" in out
 
+    def test_binary_stdout_is_decoded_permissively(self, tmp_path):
+        """Non-UTF-8 output must not be silently swallowed by the tool.
+
+        The bug was that ``text=True`` decodes stdout with strict UTF-8 by
+        default, so a command whose output contains non-UTF-8 bytes (e.g.
+        ``cat`` of a binary file) raised ``UnicodeDecodeError`` inside the
+        daemon worker thread; the traceback was printed to the agent's stderr
+        while the tool reported ``STDOUT:\n\nSTDERR:\n`` -- an apparently
+        successful run with empty output. With ``encoding="utf-8"`` and
+        ``errors="replace"`` the bad bytes come back as U+FFFD and the output
+        is returned normally.
+        """
+        binary = tmp_path / "binary.bin"
+        binary.write_bytes(b"\xff\xfe\x00abc\xff")
+        out = _run_shell({"command": f"cat {binary}"})
+        assert out.startswith("STDOUT:")
+        assert not out.startswith("Error executing run_shell:")
+        assert "\ufffd" in out  # the non-UTF-8 bytes, replaced
+        assert "abc" in out  # and the decodable bytes preserved
+
     def test_bound_is_precise_for_a_hanging_command(self, monkeypatch):
         """A command that never terminates is killed at the timeout, not later.
 

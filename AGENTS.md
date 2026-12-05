@@ -301,6 +301,17 @@ cleaned up deliberately:
   for the group to exit before returning, guaranteeing that no leftover process
   from a timed-out command survives into the next step. This is what stops a
   runaway `sleep`/`curl | ...` pipeline from hanging the agent forever.
+- **Binary output is decoded, never fatal.** `run_shell` decodes stdout/stderr
+  as UTF-8 with `errors="replace"` (the same permissive family `_grep` uses)
+  instead of `text=True`, whose default strict decoding raises
+  `UnicodeDecodeError` on non-UTF-8 bytes. That exception used to die *inside
+  the daemon worker thread* — a raw traceback on the agent's stderr while the
+  tool reported `STDOUT:` / `STDERR:` empty, so any `cat`/`xxd`/build output
+  touching non-UTF-8 bytes appeared to succeed with no output. Now the bad
+  bytes come back as U+FFFD and the decodable content is preserved; and any
+  other exception the capture thread hits is recorded and re-raised on the
+  main thread, where `execute_tool` normalizes it to the usual
+  `Error executing run_shell: ...` message instead of swallowing it.
 
 These are the same guarantees the agent loop needs so that each step starts from
 a clean process state and a slow or hanging command can never wedge the loop.

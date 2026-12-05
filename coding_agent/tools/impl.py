@@ -55,7 +55,14 @@ def _run_shell(args: dict[str, Any]) -> str:
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            # Decode with utf-8 + errors="replace" (the same permissive
+            # family _grep uses) instead of text=True, whose default
+            # strict decoding raises UnicodeDecodeError on non-UTF-8
+            # output (e.g. a binary file via cat). That exception would
+            # be swallowed inside the worker thread and the tool would
+            # report empty output as if the command had succeeded.
+            encoding="utf-8",
+            errors="replace",
             start_new_session=True,  # own process group -> we can kill the whole tree
         )
     except Exception as e:  # noqa: BLE001 - defensive; surfaced below
@@ -101,8 +108,15 @@ def _communicate_with_watchdog(
     ``.stderr`` -- so on timeout we return that partial output (decoded) rather
     than nothing, and swallow the exception in the worker so it never surfaces
     as an unrelated traceback from the daemon thread.
+
+    Any *other* exception ``communicate`` raises (it must not be lost inside
+    the daemon thread, where it would only print a raw traceback while the
+    tool still reports a successful empty run) is recorded and re-raised on
+    the main thread, where ``execute_tool`` normalizes it to the usual
+    ``Error executing run_shell: ...`` message.
     """
     captured: list[str] = ["", ""]
+    worker_error: list[Exception] = []
 
     def _worker() -> None:
         try:
@@ -120,6 +134,11 @@ def _communicate_with_watchdog(
             )
             nonlocal timed_out
             timed_out = True
+        except Exception as e:  # noqa: BLE001 - surfaced on the main thread below
+            # Never let a capture failure die silently in the daemon thread:
+            # record it so the main thread can re-raise it instead of
+            # reporting an empty, apparently successful run.
+            worker_error.append(e)
 
     timed_out = False
     worker = threading.Thread(target=_worker, daemon=True)
@@ -138,8 +157,12 @@ def _communicate_with_watchdog(
         # limit is hit, then release the worker's hold on the pipes.
         _kill_process_group(proc)
         worker.join()
+        if worker_error:
+            raise worker_error[0]
         return captured[0], captured[1], True
 
+    if worker_error:
+        raise worker_error[0]
     return captured[0], captured[1], False
 
 
