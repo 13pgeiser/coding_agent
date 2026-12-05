@@ -13,7 +13,17 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the user types the prompt interactively at
 # startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+In previous step (look at git history), you've put the reasoning of the
+model in blue boxes. It looks good but sadly, it does not display live
+anymore. So, if the reasoning takes long, it gives the impression that
+the model is stuck.
+Is it possible to improve?
+
+Please try to fix. You may have to put DEFAULT_PROMPT back to None to make
+all the tests pass. Update AGENTS.md if needed and commit when you're
+done.
+"""
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
