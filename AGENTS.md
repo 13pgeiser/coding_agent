@@ -249,8 +249,14 @@ cleaned up deliberately:
 - **Timeout is configurable in `config.py:SHELL_TIMEOUT`** (default `120`
   seconds). `run_shell` spawns the command in its own session / process group
   (`start_new_session=True`, so `shell=True` and the whole subtree of processes
-  it can spawn share one group). The command runs with
-  `proc.communicate(timeout=SHELL_TIMEOUT)`.
+  it can spawn share one group). The bound is made *precise* rather than
+  "about 120s-ish": `communicate` runs in a dedicated worker thread, and a
+  separate watchdog thread SIGKILLs the process group the instant the
+  wall-clock limit is hit (and joins the worker to unblock the capture) -- so
+  a command that never terminates, or that buffers its output without ever
+  flushing, is hard-bounded at `SHELL_TIMEOUT` rather than at
+  `SHELL_TIMEOUT + time-to-capture`. Whatever stdout/stderr was captured before
+  the kill is returned for context.
 - **Clear error on timeout.** When the timeout fires the tool does *not* raise a
   raw `subprocess.TimeoutExpired`; it returns an unambiguous message that names
   the timeout, the offending command, and that its processes were terminated

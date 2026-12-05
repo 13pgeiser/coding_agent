@@ -13,24 +13,7 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the user types the prompt interactively at
 # startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-`SHELL_TIMEOUT` is not enforced — a tool can hang the loop past the cap — **High**
-The docstrings in `config.py`, `agent.py`, and `tools/impl.py` all claim the
-shell call is "bounded by `SHELL_TIMEOUT` (120s)". In practice the timeout only
-runs when `proc.communicate(timeout=...)` raises
-`subprocess.TimeoutExpired`. If the command never terminates, `communicate()`
-returns the captured output and the tool **completes normally at that moment**,
-so the effective bound is `SHELL_TIMEOUT + time-to-capture`, and there is no
-independent watchdog that fires the instant the wall-clock limit is hit. For a
-`sleep 3600`-style hang the guarantee is approximately right, but anything that
-produces output slowly or never flushes is not hard-bounded to 120s.
-**Recommendation:** run the command in its own thread that calls
-`communicate(timeout=...)`, and a separate watchdog that SIGKILLs the process
-group the moment the timeout fires (and returns whatever was captured so far).
-That makes the bound precise rather than "about 120s-ish".
-
-Please fix, update AGENTS.md and commit your changes when you're done.
-"""
+DEFAULT_PROMPT = None
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "

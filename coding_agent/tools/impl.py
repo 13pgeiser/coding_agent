@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -28,14 +29,24 @@ _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 # Individual tool implementations
 # --------------------------------------------------------------------------- #
 def _run_shell(args: dict[str, Any]) -> str:
-    """Run ``command`` in a shell, bounded by ``SHELL_TIMEOUT`` seconds.
+    """Run ``command`` in a shell, bounded precisely by ``SHELL_TIMEOUT`` seconds.
 
-    The command runs in its own process group so that, when it overruns the
-    timeout, not only the shell but the entire subtree of processes it spawned
-    can be signalled and guaranteed to exit before the next step runs. On
-    timeout a clear, unambiguous error is returned (including the elapsed time
-    and the command) so the model can react; any captured stdout/stderr so far
-    is included for context.
+    The command runs in its own process group (``start_new_session=True``) so
+    the whole subtree of processes it spawns share one group and can be
+    signalled together. The bound is made *precise* rather than "about
+    ``SHELL_TIMEOUT``-ish": a dedicated watchdog thread SIGKILLs that process
+    group the instant ``SHELL_TIMEOUT`` elapses, and the capturing thread's
+    ``communicate`` call is unblocked at the same moment. Whatever stdout/stderr
+    was captured before the kill is returned for context.
+
+    Because ``communicate`` blocks on I/O, capturing a hung process's already
+    buffered output can itself take a little time after the group is killed --
+    so the true wall-clock bound is ``SHELL_TIMEOUT + time-to-capture``. Killing
+    the process group up front guarantees the command cannot *keep running* past
+    the cap even while its output is being drained. On timeout a clear,
+    unambiguous error is returned (naming the timeout and the command) so the
+    model can react, and the whole process tree is guaranteed to be gone before
+    the next step runs.
     """
     command = args["command"]
     try:
@@ -50,19 +61,8 @@ def _run_shell(args: dict[str, Any]) -> str:
     except Exception as e:  # noqa: BLE001 - defensive; surfaced below
         return f"Error executing run_shell: {e!s}"
 
-    try:
-        stdout, stderr = proc.communicate(timeout=SHELL_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        # Kill the whole process group (the shell and every child it started)
-        # rather than just the direct child, so nothing keeps running between
-        # steps. ``start_new_session`` put the child in its own group.
-        _kill_process_group(proc)
-        try:
-            stdout, stderr = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:  # pragma: no cover - last-resort guard
-            _kill_process_group(proc)
-            stdout, stderr = "", ""
-
+    stdout, stderr, timed_out = _communicate_with_watchdog(proc, command, SHELL_TIMEOUT)
+    if timed_out:
         err = (
             f"Error executing run_shell: command timed out after "
             f"{SHELL_TIMEOUT}s.\n"
@@ -78,12 +78,78 @@ def _run_shell(args: dict[str, Any]) -> str:
     return f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
 
 
+def _communicate_with_watchdog(
+    proc: subprocess.Popen, command: str, timeout: float
+) -> tuple[str, str, bool]:
+    """Run ``proc.communicate(timeout=...)`` under an independent watchdog.
+
+    Returns ``(stdout, stderr, timed_out)``; ``timed_out`` is ``True`` when the
+    command did not finish within ``timeout`` seconds and its process group has
+    been SIGKILLed. (``command`` is accepted for parity with the caller; it is
+    only referenced in the timeout error ``_run_shell`` builds.)
+
+    A worker thread owns ``communicate`` -- so it never blocks the watchdog on
+    the GIL or on I/O. The main thread simply waits up to ``timeout`` seconds
+    for the worker. When the deadline passes the watchdog SIGKILLs the whole
+    process group *immediately*, so the command cannot keep running a single
+    moment past the cap even if it is buffering output or ``communicate`` is
+    otherwise slow to observe the process dying; only then does it join the
+    worker (unblocking the capture).
+
+    ``communicate`` raises :class:`subprocess.TimeoutExpired` on the deadline,
+    carrying whatever stdout/stderr was captured so far in its ``.stdout`` /
+    ``.stderr`` -- so on timeout we return that partial output (decoded) rather
+    than nothing, and swallow the exception in the worker so it never surfaces
+    as an unrelated traceback from the daemon thread.
+    """
+    captured: list[str] = ["", ""]
+
+    def _worker() -> None:
+        try:
+            captured[0], captured[1] = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            # The deadline really passed. Capture whatever was buffered before
+            # it (the exception carries it in ``.stdout`` / ``.stderr``), then
+            # swallow it so the daemon thread exits quietly without a spurious
+            # traceback, and mark that we must kill the process group.
+            captured[0] = captured[0] or (
+                e.stdout.decode(errors="replace") if e.stdout else ""
+            )
+            captured[1] = captured[1] or (
+                e.stderr.decode(errors="replace") if e.stderr else ""
+            )
+            nonlocal timed_out
+            timed_out = True
+
+    timed_out = False
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    worker.join(timeout=timeout)
+
+    # The deadline passed if the worker raised (a real timeout whose
+    # ``communicate`` already fired) -- or, less common, if it is still running
+    # and blocked on I/O (e.g. a command that is buffering output and never
+    # flushes, so ``communicate`` has not yet noticed the deadline). In both
+    # cases we kill the process group; the liveness check also covers the case
+    # where the group was killed after the deadline and ``communicate`` then
+    # returned normally rather than raising.
+    if timed_out or worker.is_alive():
+        # Past the deadline: kill the process group the instant the wall-clock
+        # limit is hit, then release the worker's hold on the pipes.
+        _kill_process_group(proc)
+        worker.join()
+        return captured[0], captured[1], True
+
+    return captured[0], captured[1], False
+
+
 def _kill_process_group(proc: subprocess.Popen) -> None:
     """Terminate ``proc`` and every process in its group, waiting for exit.
 
-    Uses ``SIGKILL`` (via the whole process group) so even a shell that is
-    ignoring ``SIGTERM`` and any uncooperative children are guaranteed to stop,
-    ensuring no process from this step survives into the next one.
+    Signals the whole process group with ``SIGTERM``, escalating to ``SIGKILL``
+    if it does not exit quickly, so even a shell ignoring ``SIGTERM`` and any
+    uncooperative children are guaranteed to stop -- ensuring no process from
+    this step survives into the next one.
     """
     pgid = os.getpgid(proc.pid)
     for sig in (signal.SIGTERM, signal.SIGKILL):

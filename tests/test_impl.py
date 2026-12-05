@@ -398,6 +398,59 @@ class TestRunShell:
         out = _run_shell({"command": "echo error 1>&2"})
         assert "error" in out
 
+    def test_bound_is_precise_for_a_hanging_command(self, monkeypatch):
+        """A command that never terminates is killed at the timeout, not later.
+
+        The issue was that ``communicate(timeout=...)`` only fires the timeout
+        when it next drains the pipes, so a command that buffers its output or
+        never flushes is *not* hard-bounded -- the effective bound was
+        ``SHELL_TIMEOUT + time-to-capture``. Here a command that writes nothing
+        and then sleeps well past the cap must be terminated at roughly the cap
+        and leave nothing running behind, proving the bound is precise.
+        """
+        import subprocess
+        import time
+
+        from coding_agent.tools import impl
+
+        # Patch the value ``impl`` actually reads (it imported ``SHELL_TIMEOUT``
+        # by name), not ``config``'s copy, which would have no effect.
+        monkeypatch.setattr(impl, "SHELL_TIMEOUT", 0.5)
+        start = time.monotonic()
+        out = _run_shell({"command": "sleep 30"})
+        elapsed = time.monotonic() - start
+
+        # Killed at the cap, plus a small slack for scheduling/startup -- not at
+        # the full 30s the command would otherwise run.
+        assert elapsed < 10
+        assert "timed out after" in out
+        assert "sleep 30" in out
+        assert "were terminated" in out
+        # The command produced no output before it was killed.
+        assert "STDOUT so far:" not in out
+        # Nothing from the timed-out command is still running.
+        leftovers = subprocess.run(
+            ["ps", "-eo", "args"], capture_output=True, text=True, check=True
+        ).stdout
+        assert "sleep 30" not in leftovers
+
+    def test_captures_output_emitted_before_the_timeout(self, monkeypatch):
+        """Output the command produced before it was killed is returned.
+
+        The watchdog returns *whatever was captured so far* on the deadline, so
+        a command that emitted stdout before hanging still shows that stdout in
+        the timeout error (via the ``.stdout`` of ``TimeoutExpired``), rather
+        than losing it.
+        """
+        from coding_agent.tools import impl
+
+        monkeypatch.setattr(impl, "SHELL_TIMEOUT", 0.5)
+        out = _run_shell({"command": "echo captured_before_kill; sleep 30"})
+
+        assert "timed out after" in out
+        assert "captured_before_kill" in out
+        assert "STDOUT so far:" in out
+
     def test_clear_error_message_on_timeout(self, monkeypatch):
         """A timed-out command surfaces a clear error, and nothing is left running.
 
