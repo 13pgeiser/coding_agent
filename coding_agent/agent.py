@@ -63,6 +63,7 @@ from .compaction import CompactionResult, compact_conversation
 from .config import (
     BASE_URL,
     COMPACT_MARGIN,
+    MAX_CONTEXT,
     MAX_EMPTY_TURNS,
     MAX_STEPS,
     REASONING_EFFORT,
@@ -235,6 +236,9 @@ def run_agent(
             # the loop knows the model's budget without hard-coding it in
             # config.py:MODEL.
             max_context = proxy.resolve_max_context(model)
+            if MAX_CONTEXT:
+                max_context = min(max_context, MAX_CONTEXT)
+
             console.print(
                 f"[dim]Proxy[/dim] context window: [b]{max_context} tokens[/b]"
             )
@@ -249,6 +253,7 @@ def run_agent(
             # the model's chat template rejects fails *every* completion, so
             # the effort must match what the proxy exposes.
             reasoning_effort = proxy.resolve_reasoning_effort(model, REASONING_EFFORT)
+            reasoning_effort = 'low' # ugly hack
             if reasoning_effort:
                 console.print(
                     f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]"

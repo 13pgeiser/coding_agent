@@ -36,6 +36,8 @@ MODEL: str | None = None
 # between depth and speed.
 REASONING_EFFORT = "medium"
 
+MAX_CONTEXT = 262144
+
 # Upper bound on agent steps (one LLM round-trip + its tool executions each).
 # Bumped to 500 so long-horizon tasks can finish without being cut short.
 MAX_STEPS = 500
@@ -99,7 +101,7 @@ COMPACT_MARGIN = 32768
 # the model gets a clear error message saying how big it was and how to retry
 # with a smaller, more targeted call. Set to 8192 so even the largest single
 # result stays a small fraction of a typical context window.
-OUTPUT_MARGIN = 8192
+OUTPUT_MARGIN = 16384
 
 # Upper bound (seconds) on how long a single proxy request may block before it
 # fails, applied to every phase of the request (connect, read, write, pool).
