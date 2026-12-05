@@ -13,50 +13,7 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the user types the prompt interactively at
 # startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-Compaction produces an orphaned `tool` message →
-	next request is rejected; deterministic crash loop
-
-`compaction.py` — `_trim_turns` (lines 101–105) and `summarize_old_turns`
-(lines 129–141) both protect `tail = messages[-1:]`. But compaction runs at
-the **start of a step** (`agent.py:_maybe_compact`), and at that point the
-conversation *always ends on the previous step's last tool result*. So the
-protected "tail" is a `tool` message whose answering assistant turn is among
-the dropped messages:
-
-```
-$ _trim_turns([system, task, a1(tc), t1, a2(tc), t2], budget=10)
--> roles: ['system', 'tool']          # orphaned tool result
-$ summarize shape:
--> roles: ['system', 'user', 'tool']  # summary + orphaned tool result
-```
-
-OpenAI-compatible APIs reject a `tool` message that does not respond to a
-preceding assistant `tool_calls` message, so the step after compaction raises
-`APIError`, `run_agent` re-raises, and the run dies. Worse, it is a
-**deterministic crash loop**: compaction mutates `messages` in place *after*
-the last checkpoint write, so `session.json` still holds the pre-compaction
-state; the exception path never clears it; every future resume replays the
-same state, re-compacts, and hits the same rejection — forever, once the
-budget is exceeded.
-
-Additionally, `summarize_old_turns` silently **drops the original user task**
-(turn index 1 is in `old`, `head` is only the system prompt), so the task
-text survives only via the model-written summary.
-
-*Fix.* Compaction must protect a **replay-valid suffix**, not "the last
-message": walk back from the end while messages are `tool` results and include
-their answering assistant turn in the protected tail (the same invariant the
-session-resume logic in `agent.py` already enforces). Also always keep the
-user task message (index 1) out of `old`/the trimmable middle — it is cheap
-and it is the thing the summary is supposed to preserve. Add a regression test
-that compacts a conversation whose last message is a tool result and asserts
-every `tool` message in the result has a matching preceding assistant call.
-
-Please fix. You may have to put DEFAULT_PROMPT back to None to make
-all the tests pass. Update AGENTS.md if needed and commit when you're
-done.
-"""
+DEFAULT_PROMPT = None
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "

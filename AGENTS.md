@@ -308,8 +308,9 @@ a clean process state and a slow or hanging command can never wedge the loop.
 **Tool output is bounded to `config.py:OUTPUT_MARGIN` (default `8192` tokens).**
 Any of the eleven tools can produce an output larger than the compaction
 budget (an unbounded `grep`, a whole large file via `read_file`, a chatty
-`run_shell`), and compaction can only drop the *older* turns (the most recent
-turn is always kept) -- so a single result that large on its own would make the
+`run_shell`), and compaction can only drop the *older* turns (the replay-valid
+recent suffix is always kept, see *Context window / compaction*) -- so a single
+result that large on its own would make the
 whole conversation uncompactable and stop the loop. To keep every result
 compactable by construction, `execute_tool` (the single choke point every tool
 result passes through) counts every output and replaces anything over
@@ -366,9 +367,24 @@ spent it compacts (compressing older turns) before requesting the next step.
     turns (highest-success when the proxy supports reasoning, since it preserves
     the most task intent).
   - **`trim`** — deterministically drops the oldest turns until the payload
-    actually fits within the budget (system prompt and the most recent turns
-    are always kept). Chosen when summarization is unavailable, so compaction
-    never fails just because the proxy lacks a reasoning capability.
+    actually fits within the budget (the system prompt, the user task, and a
+    replay-valid recent suffix are always kept). Chosen when summarization is
+    unavailable, so compaction never fails just because the proxy lacks a
+    reasoning capability.
+
+  Both strategies protect a **replay-valid suffix**, not "the last message".
+  Compaction runs at the start of a step, where the conversation always ends
+  on the previous step's last tool result — an OpenAI-compatible API rejects a
+  `tool` message that does not answer a preceding assistant `tool_calls`
+  message, so the protected tail is that run of trailing tool results *plus*
+  the assistant turn whose calls they answer (the same invariant the
+  session-resume logic in `agent.py` enforces), and the user task (index 1)
+  is always kept out of the dropped middle — it is cheap, and it is the thing
+  the summary is supposed to preserve. Getting this wrong used to orphan the
+  last tool result, so the step after compaction was rejected; since
+  compaction mutates the conversation in place after the last checkpoint
+  write, every later resume replayed the same state and hit the same
+  rejection — a deterministic crash loop.
 
   **Success is verified in tokens, not messages.** A reported "successful"
   compaction is provably a real reduction: `compact_conversation` raises
@@ -377,10 +393,11 @@ spent it compacts (compressing older turns) before requesting the next step.
   alone is no proof of a reduced payload). And the loop re-measures the
   payload with tiktoken *after* compaction: it proceeds to the next step only
   when the compacted conversation is actually within `max_context -
-  COMPACT_MARGIN`. Compaction protects the most recent turn, so if that turn
-  alone (e.g. a very large tool result) exceeds the budget nothing more can be
-  dropped, the conversation cannot be compacted to fit, and the loop stops with
-  a clear message instead of sending a request the proxy would reject.
+  COMPACT_MARGIN`. Compaction protects the replay-valid recent suffix (and the
+  system prompt + user task), so if that suffix alone (e.g. a very large tool
+  result) exceeds the budget nothing more can be dropped, the conversation
+  cannot be compacted to fit, and the loop stops with a clear message instead
+  of sending a request the proxy would reject.
 
   The chosen strategy is reported on the console (e.g.
   `Proxy compacted (trim): dropped oldest turn(s)...`), and a failed compaction

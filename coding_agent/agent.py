@@ -258,9 +258,10 @@ def run_agent(
             # here -- ``sent_tokens`` was taken *before* compaction and is stale
             # once history was replaced -- so a reported "successful" compaction
             # only lets the loop proceed when it is provably within budget.
-            # Compaction can only drop the *older* turns -- the most recent turn
-            # is protected -- so if a single recent turn (e.g. a very large tool
-            # result) already exceeds the compaction budget, trimming keeps it
+            # Compaction can only drop the *older* turns -- the replay-valid
+            # recent suffix is protected -- so if a single recent turn (e.g. a
+            # very large tool result) already exceeds the compaction budget,
+            # trimming keeps it
             # and the payload still overflows. The conversation therefore cannot
             # be compacted to fit, so stop here rather than sending a request
             # the proxy would reject for exceeding its context window.

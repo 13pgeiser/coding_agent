@@ -26,6 +26,15 @@ going:
   chosen when summarization is unavailable or would lose too much of the recent
   history.
 
+Both strategies protect a *replay-valid suffix* rather than "the last
+message": compaction runs at the start of a step, where the conversation ends
+on the previous step's last tool result, and an OpenAI-compatible API rejects
+a ``tool`` message that does not answer a preceding assistant ``tool_calls``
+message. So the protected tail is the trailing run of tool results *plus* the
+assistant turn whose calls they answer (see
+:func:`_protected_tail_start`), and the system prompt and the user task (the
+second message) are always kept out of the dropped middle.
+
 The public entry point is :func:`compact_conversation`, which inspects the
 history, runs the chosen strategy, and reports what it did.
 """
@@ -70,6 +79,26 @@ def _token_count(messages: list[ChatCompletionMessageParam]) -> int:
     return tokens_in_messages(messages)
 
 
+def _protected_tail_start(messages: list[ChatCompletionMessageParam]) -> int:
+    """Index of the first message of the replay-valid protected tail.
+
+    Compaction runs at the start of a step, where the conversation normally
+    ends on the previous step's last tool result. Protecting only
+    ``messages[-1:]`` would orphan that ``tool`` message: its answering
+    assistant turn can sit in the dropped middle, and an OpenAI-compatible
+    API rejects a ``tool`` message that does not answer a preceding
+    assistant ``tool_calls`` message. So walk back while the trailing
+    messages are ``tool`` results and pull the tail start back to the
+    assistant turn whose calls they answer -- the same replay-valid suffix
+    invariant the session-resume logic in ``agent.py`` enforces. If the
+    last message is not a tool result, the tail is just that message.
+    """
+    i = len(messages) - 1
+    while i > 0 and messages[i].get("role") == "tool":
+        i -= 1
+    return i
+
+
 # --------------------------------------------------------------------------- #
 # Strategy implementations. Each returns the *compacted* message list; the
 # caller (``compact_conversation``) runs it in place and computes the savings.
@@ -82,29 +111,36 @@ def _trim_turns(
 ) -> list[ChatCompletionMessageParam]:
     """Drop the oldest turns until the payload fits within ``budget`` tokens.
 
-    The system prompt (first message) and the final user task (last message)
-    are always kept, and the most recent turns are protected so a compaction
-    never trims away the context the model needs most. Turns are dropped
-    oldest-first until the payload actually fits within ``budget`` tokens --
-    the check is on token size, not a round number of turns, because token
-    size per turn is uneven. Returns the compacted message list; it fits the
-    budget unless the *protected* turns alone (head + tail) exceed it, in
-    which case nothing more can be dropped and the caller must treat the
-    conversation as uncompactable.
+    The system prompt (first message), the user task (second message), and a
+    *replay-valid suffix* are always kept, and only the turns between them are
+    dropped, oldest first, so a compaction never trims away the context the
+    model needs most. The protected suffix is not "the last message": since
+    compaction runs at the start of a step, the conversation usually ends on
+    the previous step's last tool result, and keeping that ``tool`` message
+    without its answering assistant turn would produce a conversation the
+    proxy rejects. Turns are dropped oldest-first until the payload actually
+    fits within ``budget`` tokens -- the check is on token size, not a round
+    number of turns, because token size per turn is uneven. Returns the
+    compacted message list; it fits the budget unless the *protected* turns
+    alone (head + tail) exceed it, in which case nothing more can be dropped
+    and the caller must treat the conversation as uncompactable.
     """
     if len(messages) <= 1 or _token_count(messages) <= budget:
         return list(messages)
 
-    # Always keep the system prompt (first message) and the current task / most
-    # recent turn (last message); only the turns *between* them may be trimmed,
-    # oldest first, so a compaction never drops the context the model needs most.
-    head = messages[0]
-    tail = messages[-1:]
-    middle = list(messages[1:-1])
-    while middle and _token_count([head, *middle, *tail]) > budget:
+    # Always keep the system prompt + user task (first two messages) and the
+    # replay-valid recent suffix (trailing tool results plus the assistant
+    # turn whose tool calls they answer); only the turns *between* them may be
+    # trimmed, oldest first.
+    head_end = min(2, len(messages))
+    tail_start = max(_protected_tail_start(messages), head_end)
+    head = messages[:head_end]
+    tail = messages[tail_start:]
+    middle = list(messages[head_end:tail_start])
+    while middle and _token_count([*head, *middle, *tail]) > budget:
         middle.pop(0)
 
-    return [head, *middle, *tail]
+    return [*head, *middle, *tail]
 
 
 def summarize_old_turns(
@@ -116,24 +152,28 @@ def summarize_old_turns(
     """Replace the oldest turns with a model-generated summary.
 
     The model is asked to summarise the older turns so the task can continue
-    without those messages consuming the context window. The summary is inserted
-    before the most recent turn, so the model still sees its own latest message
-    and the original user task intact. Returns a :class:`CompactionResult`
-    describing what was summarised.
+    without those messages consuming the context window. The summary is
+    inserted after the user task and before the replay-valid recent suffix, so
+    the model still sees the original task intact and its own latest
+    assistant turn plus the tool results that answer it. Returns a
+    :class:`CompactionResult` describing what was summarised.
 
     Raises ``RuntimeError`` if there is nothing to summarise (no turns other
     than the system prompt), which the caller scores as unavailable and falls
     back from.
     """
-    # The last turn is recent enough to keep as-is; summarise the rest.
-    tail = messages[-1:]
-    head = [messages[0]] if messages and messages[0].get("role") == "system" else []
-    # A single message (the system prompt itself) is nothing to compact, so
-    # raise; but ``[system, task]`` has no non-system turn *other than* the
-    # protected last turn, so it is summarised as empty rather than erroring.
     if len(messages) <= 1:
         raise RuntimeError("no non-system turns to summarise")
-    old = [m for m in messages[:-1] if m.get("role") not in ("system",)]
+    # The user task (second message) is never summarised: it is cheap to keep
+    # and it is exactly what the summary is supposed to preserve.
+    head_end = min(2, len(messages))
+    # The recent suffix is replay-valid (trailing tool results plus the
+    # assistant turn whose tool calls they answer), so compaction never leaves
+    # an orphaned ``tool`` message for the proxy to reject.
+    tail_start = max(_protected_tail_start(messages), head_end)
+    head = messages[:head_end]
+    old = list(messages[head_end:tail_start])
+    tail = messages[tail_start:]
 
     summary_prompt = (
         "Summarise the following messages from an ongoing coding task. "
@@ -142,9 +182,10 @@ def summarize_old_turns(
     )
     summary_text = _summarize_with_model(old, summary_prompt)
 
-    # Keep the system prompt and final turn intact, drop the old tool/assistant
-    # turns, and insert the summary *before* the final turn so the model sees it
-    # first while still seeing its own latest message and the user task intact.
+    # Keep the system prompt and the user task intact, drop the old
+    # assistant/tool turns, and insert the summary *after* the task and *before*
+    # the protected recent suffix, so the model sees the summary first while
+    # still seeing the task and its own latest turn intact.
     compacted: list[ChatCompletionMessageParam] = [*head]
     compacted.append({"role": "user", "content": summary_text})
     compacted.extend(tail)
@@ -272,8 +313,9 @@ def compact_conversation(
     grow the payload in tokens. The loop treats the failure as non-fatal.
 
     A returned result is a *shrunken* conversation, but not necessarily one
-    within ``budget``: the strategy protects the most recent turn, so if that
-    turn alone exceeds the budget there is nothing left to drop. Callers that
+    within ``budget``: the strategy protects the replay-valid recent suffix
+    (and the system prompt + user task), so if that suffix alone exceeds the
+    budget there is nothing left to drop. Callers that
     need a provably within-budget payload must re-measure the result in tokens
     after compaction and stop when it still does not fit.
     """
