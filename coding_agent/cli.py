@@ -13,7 +13,27 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the user types the prompt interactively at
 # startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+Malformed or truncated tool-call JSON crashes the whole run
+
+`agent.py:394` — `func_args = json.loads(tool_call["function"]["arguments"] or "{}")`
+sits outside any per-call guard. Models do emit malformed JSON, and
+`finish_reason == "length"` (truncation mid-arguments) is captured at
+`agent.py:838` but never inspected. Either way `JSONDecodeError` escapes the
+tool loop and is caught only by the top-level `except Exception` in
+`run_agent` — aborting a run that could have recovered by simply telling the
+model "your arguments were not valid JSON; try again" through the normal tool
+result channel.
+
+*Fix.* Wrap the parse in `try/except json.JSONDecodeError`, return
+`Error executing {name}: arguments were not valid JSON: ...` as that call's
+tool result, and log it. Also special-case `finish_reason == "length"` with a
+clear "response was truncated" message.
+
+Please fix. You may have to put DEFAULT_PROMPT back to None to make
+all the tests pass. Update AGENTS.md if needed and commit when you're
+done.
+"""
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
