@@ -7,12 +7,16 @@ Output is rendered with the ``rich`` library so the three kinds of console
 output are visually distinct -- the model's *reasoning* (its "thinking"), each
 tool *call/result* as a step, and the final *answer* to the user:
 
-* **Reasoning** is shown in its own **titled panel** (``Thinking``), dimmed,
-  so it reads as a private stream of thought that is *clearly separated* from
-  tool output. Rendering it inline would let the model's thoughts bleed into
-  the tool-output panel -- the very blur the docs warn against -- so the loop
-  collects a step's reasoning while it streams in and prints it as a distinct
-  panel *before* the tool call, so "thinking" never blurs with "tool output".
+* **Reasoning** is shown in its own **titled panel** (``Thinking``), with a
+  blue border, so it reads as a private stream of thought that is *clearly
+  separated* from tool output. Rendering it inline would let the model's
+  thoughts bleed into the tool-output panel -- the very blur the docs warn
+  against -- so it always stays in its own panel, *before* the tool call. The
+  panel is nonetheless updated **live** as the reasoning streams in (a
+  ``rich`` ``Live`` display in ``_run_completion``): it appears as soon as the
+  first fragment arrives and grows in place on every later fragment, so a long
+  thinking phase visibly progresses instead of looking like a hang, and the
+  completed panel is left in place when the step's stream ends.
 * **Steps** are grouped with ``rich`` horizontal rules and every tool call /
   result is wrapped in a ``rich`` panel with a coloured title, so the command
   output is obvious at a glance. The call line shows the JSON arguments in
@@ -40,6 +44,7 @@ from openai import APIError
 from openai.types import CompletionUsage
 from openai.types.chat import ChatCompletionMessageParam
 from rich.console import Console
+from rich.live import Live
 from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
@@ -275,18 +280,9 @@ def run_agent(
                     logger.log(f"step {step + 1} final answer:\n{message['content']}")
                     session.clear_session(session_file)
                     logger.log(f"session finished; removed {session_file}")
-                    # The step's reasoning is shown as its own panel just
-                    # above the answer, keeping it visually separate.
-                    if reasoning:
-                        console.print()
-                        console.print(
-                            Panel(
-                                reasoning,
-                                title="[b]Thinking[/b]",
-                                title_align="left",
-                                style="bold blue",
-                            )
-                        )
+                    # The step's reasoning, if any, was already shown live in
+                    # its own Thinking panel while it streamed in (see
+                    # ``_run_completion``); the answer panel goes above it.
                     console.print()
                     console.print(
                         Panel(
@@ -336,22 +332,9 @@ def run_agent(
 
             empty_turns = 0
 
-            # Render the step's reasoning as its own panel *before* the tool
-            # output, so "thinking" is clearly separated from "tool output"
-            # rather than bleeding into the tool-output panel. The reasoning was
-            # collected (not shown live) during streaming -- see
-            # ``_run_completion`` -- specifically so it can be presented as a
-            # single, self-contained block here.
-            if reasoning:
-                console.print()
-                console.print(
-                    Panel(
-                        reasoning,
-                        title="[b]Thinking[/b]",
-                        title_align="left",
-                        style="bold blue",
-                    )
-                )
+            # The step's reasoning, if any, was already shown live in its own
+            # Thinking panel while it streamed in (see ``_run_completion``),
+            # above the tool calls; it is not printed again here.
 
             # Execute every tool the model requested.
             # This agent only supports function tools; a custom tool call
@@ -552,6 +535,20 @@ def _maybe_compact(
     return result
 
 
+def _thinking_panel(reasoning: str) -> Panel:
+    """The blue-bordered ``Thinking`` panel wrapping the streamed reasoning.
+
+    Rendered as its own titled panel (never inline) so the model's thoughts
+    stay visually distinct from any tool-output panel that follows.
+    """
+    return Panel(
+        reasoning,
+        title="[b]Thinking[/b]",
+        title_align="left",
+        style="bold blue",
+    )
+
+
 def _run_completion(
     console: Console,
     messages: list[ChatCompletionMessageParam],
@@ -560,22 +557,22 @@ def _run_completion(
 ) -> tuple[AssistantMessage, str, CompletionUsage | None]:
     """Run one streamed completion and return ``(message, reasoning, usage)``.
 
-    Streams the response so the model's reasoning can be shown after it is
-    produced. Reasoning fragments are collected (not printed) as they arrive, so
-    the loop can render them as a single, self-contained block. Proxies differ
-    in convention, so both are checked -- OpenAI o-series expose
-    ``delta.reasoning`` while llama.cpp proxies surface each fragment under
-    ``delta.model_extra["reasoning_content"]``. Content and function tool calls
-    are accumulated and returned in a normalised assistant message ready to
-    append to ``messages``. The returned ``reasoning`` is the concatenation of
-    all fragments; the caller renders it as its own titled panel, clearly
-    separated from tool output (see ``_run_agent``'s step loop).
+    Streams the response so the model's reasoning can be shown *live*, in its
+    own titled ``Thinking`` panel (blue border), as it is produced. The panel
+    is rendered the moment the first reasoning fragment arrives and updated in
+    place (a ``rich`` ``Live`` display) on every later fragment, so a long
+    thinking phase visibly progresses instead of looking like a hang; when the
+    step's stream ends the completed panel is left in place. This keeps the
+    reasoning *distinct* from tool output -- the model thinks *before* it
+    calls a tool, so rendering it inline would bleed into the tool-output
+    panel -- while still showing it live rather than only after the step.
 
-    Rendering reasoning inline, as it streams, is deliberately avoided: the
-    model thinks *before* it calls a tool, so inline reasoning would bleed into
-    the tool-output panel -- the exact blur this loop's design warns against.
-    Showing it as a distinct panel before the tool call keeps "thinking" and
-    "tool output" visually separate.
+    Proxies differ in convention, so both are checked -- OpenAI o-series
+    expose ``delta.reasoning`` while llama.cpp proxies surface each fragment
+    under ``delta.model_extra["reasoning_content"]``. Content and function
+    tool calls are accumulated and returned in a normalised assistant message
+    ready to append to ``messages``. The returned ``reasoning`` is the
+    concatenation of all fragments.
 
     ``usage`` is the proxy-reported :class:`CompletionUsage` from the final
     stream chunk (requested via ``stream_options: {"include_usage": true}``),
@@ -634,46 +631,71 @@ def _run_completion(
     finish_reason: str | None = None
     usage: CompletionUsage | None = None
 
-    for chunk in stream:
-        # The final stream chunk carries the proxy-reported token usage
-        # (requested via stream_options) and no choices.
-        if getattr(chunk, "usage", None) is not None:
-            usage = chunk.usage
-        for choice in chunk.choices or []:
-            delta = choice.delta
-            finish_reason = choice.finish_reason or finish_reason
+    # Live "Thinking" panel: the reasoning is rendered as its own panel *as
+    # it streams in* (the panel appears on the first fragment and is updated
+    # in place on every later one), so a long thinking phase visibly
+    # progresses instead of looking like a hang. Stopping the Live display
+    # leaves the completed panel on the console.
+    live: Live | None = None
 
-            # Live reasoning: print it as it streams in. Two conventions are in
-            # use across proxies/models: OpenAI o-series expose ``delta.reasoning``,
-            # while llama.cpp proxies surface each fragment under
-            # ``delta.model_extra["reasoning_content"]``. Check both so live
-            # reasoning displays regardless of which convention the proxy uses.
-            reasoning = getattr(delta, "reasoning", None)
-            if reasoning is None:
-                extra = getattr(delta, "model_extra", None) or {}
-                reasoning = extra.get("reasoning_content")
-            if reasoning:
-                reasoning_parts.append(reasoning)
+    try:
+        for chunk in stream:
+            # The final stream chunk carries the proxy-reported token usage
+            # (requested via stream_options) and no choices.
+            if getattr(chunk, "usage", None) is not None:
+                usage = chunk.usage
+            for choice in chunk.choices or []:
+                delta = choice.delta
+                finish_reason = choice.finish_reason or finish_reason
 
-            content = getattr(delta, "content", None)
-            if content:
-                content_parts.append(content)
+                # Live reasoning: show it as it streams in. Two conventions are
+                # in use across proxies/models: OpenAI o-series expose
+                # ``delta.reasoning``, while llama.cpp proxies surface each
+                # fragment under ``delta.model_extra["reasoning_content"]``.
+                # Check both so live reasoning displays regardless of which
+                # convention the proxy uses.
+                reasoning = getattr(delta, "reasoning", None)
+                if reasoning is None:
+                    extra = getattr(delta, "model_extra", None) or {}
+                    reasoning = extra.get("reasoning_content")
+                if reasoning:
+                    reasoning_parts.append(reasoning)
+                    # Keep the Thinking panel in sync with the streamed text:
+                    # start the Live display on the first fragment, then
+                    # update (and refresh) it on every later one so the panel
+                    # grows in place instead of appearing only when the step
+                    # has finished.
+                    panel = _thinking_panel("".join(reasoning_parts))
+                    if live is None:
+                        live = Live(panel, console=console, auto_refresh=False)
+                        live.start()
+                    else:
+                        live.update(panel, refresh=True)
 
-            # Accumulate function tool calls across deltas (id/name/arguments may
-            # arrive fragmented, hence the per-index string accumulation).
-            for call in getattr(delta, "tool_calls", None) or []:
-                index = getattr(call, "index", 0)
-                entry = tool_calls.setdefault(
-                    index, {"id": None, "name": "", "arguments": ""}
-                )
-                if getattr(call, "id", None):
-                    entry["id"] = call.id
-                fn = getattr(call, "function", None)
-                if fn is not None:
-                    if getattr(fn, "name", None):
-                        entry["name"] += fn.name
-                    if getattr(fn, "arguments", None):
-                        entry["arguments"] += fn.arguments
+                content = getattr(delta, "content", None)
+                if content:
+                    content_parts.append(content)
+
+                # Accumulate function tool calls across deltas (id/name/arguments
+                # may arrive fragmented, hence the per-index string accumulation).
+                for call in getattr(delta, "tool_calls", None) or []:
+                    index = getattr(call, "index", 0)
+                    entry = tool_calls.setdefault(
+                        index, {"id": None, "name": "", "arguments": ""}
+                    )
+                    if getattr(call, "id", None):
+                        entry["id"] = call.id
+                    fn = getattr(call, "function", None)
+                    if fn is not None:
+                        if getattr(fn, "name", None):
+                            entry["name"] += fn.name
+                        if getattr(fn, "arguments", None):
+                            entry["arguments"] += fn.arguments
+    finally:
+        # Finalise the display (leaving the completed panel on the console), or
+        # undo it if the stream died mid-way.
+        if live is not None:
+            live.stop()
 
     if usage is not None:
         logger.log(

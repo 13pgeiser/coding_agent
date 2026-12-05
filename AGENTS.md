@@ -134,18 +134,23 @@ The loop (`coding_agent/agent.py`) renders with the
 console output are visually distinct, and so a tool's *command output* and the
 model's *reasoning* never blur together:
 
-- **Reasoning** is shown in its own **titled panel** (``Thinking``), dimmed, so
-  it reads as a private stream of thought that is *clearly separated* from tool
-  output. It is **not** rendered inline: the model thinks *before* it calls a
-  tool, so inline reasoning would stream in *before* the tool-output panel and
-  bleed into it -- the exact blur this loop's design warns against. Instead the
-  loop collects a step's reasoning as it streams (without printing it) and
-  renders the whole thing as a single, self-contained panel *before* the tool
-  call, so "thinking" is always visually distinct from "tool output". It is
-  never double-printed. Reasoning fragments are handled under both conventions
-  -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies
-  (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` --
-  so this works either way.
+- **Reasoning** is shown in its own **titled panel** (``Thinking``, blue
+  border), and it is **live**: the panel is rendered as soon as the *first*
+  reasoning fragment arrives and updated in place on every later fragment (a
+  `rich` `Live` display inside `_run_completion`), so a long thinking phase
+  visibly progresses instead of making the model look stuck; the completed
+  panel is left in place when the step's stream ends. It is **not** rendered
+  inline: the model thinks *before* it calls a tool, so inline reasoning would
+  stream in *before* the tool-output panel and bleed into it -- the exact blur
+  this loop's design warns against. Keeping it in its own panel, *before* the
+  tool call, means "thinking" is always visually distinct from "tool output"
+  and is never double-printed. Reasoning fragments are handled under both
+  conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style
+  proxies (this repo's local proxy) surface each fragment under
+  ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays
+  either way. On a non-terminal stdout (pipes, captures, tests) `rich` degrades
+  gracefully: no in-place redrawing happens and the completed panel is simply
+  printed once the stream ends.
 - **Steps** are grouped with a `Coding Agent` horizontal rule and a per-step
   call line (`Step N Calling tool(args)`); every tool call and its result is
   wrapped in a coloured **panel** with a title (`Step N · tool output`), and the
