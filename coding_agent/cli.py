@@ -13,7 +13,19 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the user types the prompt interactively at
 # startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+The model's reasoning streams *inline* with tool output.
+The loop renders the model's reasoning inline (dimmed) while a step runs, but
+because reasoning streams *before* the tool call is made, it visually bleeds
+into the tool-output panel — the exact blur the docs warn against.
+**Recommendation:** render reasoning as a distinct, collapsible stream (its own
+panel or a dimmed gutter) that is clearly separated from tool-output panels, so
+"thinking" never blurs with "tool output".
+
+Please fix. You may have to put DEFAULT_PROMPT back to None to make
+all the tests pass. Update AGENTS.md if needed and commit when you're
+done.
+"""
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
