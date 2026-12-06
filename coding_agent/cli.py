@@ -13,7 +13,16 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+Integrate Nuitka. The goal is to have a single binary easy to deploy
+when running make release. Nuitka should be added to the
+requirements-dev.txt.
+
+
+You may have to put DEFAULT_PROMPT back to None to make
+all the tests pass. Update AGENTS.md if needed and commit when you're
+done.
+"""
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
