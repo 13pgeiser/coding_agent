@@ -28,7 +28,9 @@ resume test needs.
 """
 
 import json
+import logging
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -42,6 +44,7 @@ from coding_agent import config
 
 _REPO = Path(__file__).resolve().parents[1]
 BINARY = _REPO / "dist" / "coding-agent"
+MAKEFILE = _REPO / "Makefile"
 
 needs_binary = pytest.mark.skipif(
     not BINARY.exists(),
@@ -180,8 +183,15 @@ class _proxy_on_configured_port:
 # --------------------------------------------------------------------------- #
 
 
-def _run(args=(), *, stdin="", cwd=None, timeout=300):
-    """Run the binary from ``cwd``, with nothing of this repo's environment in it."""
+def _run(args=(), *, stdin: str = "\n", cwd=None, timeout=300):
+    """Run the binary from ``cwd``, with nothing of this repo's environment in it.
+
+    ``stdin`` defaults to a single newline -- an *empty* prompt -- so a test that
+    does not care what is typed can never turn into a full agent run against
+    whatever proxy happens to be listening on the configured port: the entry point
+    exits before it looks for one (which is what
+    ``test_binary_starts_and_rejects_an_empty_prompt`` checks).
+    """
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     env["PYTHONPATH"] = ""
     return subprocess.run(
@@ -220,7 +230,7 @@ def test_binary_exists_and_is_executable():
 @needs_binary
 def test_binary_starts_and_rejects_an_empty_prompt():
     """The one-file binary carries its own interpreter: no venv, no ``main.py``."""
-    result = _run(stdin="\n", cwd="/tmp")
+    result = _run(cwd="/tmp")
     assert result.returncode == 1
     assert "No prompt provided" in result.stderr
 
@@ -283,11 +293,147 @@ def test_binary_resumes_a_replayed_conversation(tmp_path):
     assert "session replay" in log
 
 
+# --------------------------------------------------------------------------- #
+# The build recipe: test code of a dependency must not be compiled in.
+# --------------------------------------------------------------------------- #
+
+
+def _release_recipe():
+    """The recipe lines of the ``release`` target (comments dropped)."""
+    text = MAKEFILE.read_text(encoding="utf-8")
+    # ``^release:`` so the target definition is found and not a ``.PHONY`` line
+    # (or a comment) that merely mentions it.
+    after = re.split(r"^release:", text, flags=re.MULTILINE)[1]
+    recipe = []
+    for line in after.splitlines()[1:]:  # drop the target's prerequisites
+        if not line.startswith("\t"):  # the target's own body has ended
+            break
+        if line.lstrip("\t").startswith("#"):
+            continue
+        recipe.append(line)
+    return "\n".join(recipe)
+
+
+def _release_command():
+    """The ``nuitka`` invocation of the ``release`` target, as one string."""
+    return _release_recipe().split("$(NUITKA)", 1)[1]
+
+
+def _flag_values(flag):
+    """The values given for a repeatable ``--flag=`` of the release recipe."""
+    return [
+        value.strip('"')
+        for value in re.findall(rf"{re.escape(flag)}=(\S+)", _release_command())
+    ]
+
+
+def test_release_keeps_test_code_out_of_the_build():
+    """A dependency's own test suite must not be compiled into the binary.
+
+    ``--include-package=<name>`` takes the *whole* package, so every dependency
+    that ships tests inside itself hands Nuitka a file importing ``pytest`` or
+    ``unittest`` -- the warning Nuitka's anti-bloat plugin reports
+    (``https://nuitka.net/info/unwanted-module.html``): a test framework compiled
+    into the binary only to report it. This asserts the exclusions that keep it
+    out, so a new dependency (or a renamed test directory) cannot silently bring
+    the warning back.
+
+    A ``--nofollow-import-to`` pattern matches a module *and everything below it*
+    (``ModuleName.matchesToShellPattern``), so excluding the test *package* is
+    enough to exclude the test modules -- that is what
+    ``--include-package``'s own documentation recommends
+    (``To avoid unwanted sub packages, e.g. tests you can e.g. do this
+    "--nofollow-import-to=*.tests"``).
+    """
+    excluded = _flag_values("--nofollow-import-to")
+
+    # ``sniffio._tests``: the suite that triggered the warning, and the reason it
+    # is worth naming explicitly although ``*.tests`` does not cover it -- the
+    # underscore prefix is sniffio's own choice, so no pattern of the form
+    # ``*.tests`` reaches it.
+    assert "sniffio._tests" in excluded
+    # ``anyio.pytest_plugin``: anyio's pytest plugin, importable only under pytest.
+    assert "anyio.pytest_plugin" in excluded
+    # ``*.tests``: Nuitka's documented convention for "a package's tests"
+    # (``certifi.tests``, ``regex.tests`` and anything added later).
+    assert "*.tests" in excluded
+
+
+def test_release_silences_no_anti_bloat_warning():
+    """The warning is fixed by *excluding* the tests, not by muting the report.
+
+    ``--noinclude-pytest-mode=allow`` (or ``--nowarn-mnemonic=unwanted-module``)
+    would make the message disappear while still compiling the test framework --
+    the opposite of what the warning is for -- so the recipe must not use them.
+    """
+    command = _release_command()
+
+    assert "--noinclude-pytest-mode" not in command
+    assert "--noinclude-unittest-mode" not in command
+    assert "--noinclude-default-mode" not in command
+    assert "--nowarn-mnemonic" not in command
+
+
+def test_release_applies_the_local_package_configuration():
+    """The ``sniffio`` rule lives in a YAML file Nuitka is told to read.
+
+    ``sniffio`` keeps its tests under ``_tests``, and no Nuitka configuration
+    covers ``sniffio`` (it covers ``regex``, ``certifi`` and dozens of others), so
+    nothing in the configuration Nuitka ships says "those tests are not wanted".
+    The recipe names the exclusion twice: as ``--nofollow-import-to=sniffio._tests``
+    (above) and here, in the format Nuitka uses for the packages it knows, so the
+    two are independent guards on the same rule.
+    """
+    paths = _flag_values("--user-package-configuration-file")
+    assert paths, "the recipe must point Nuitka at its package configuration"
+
+    config_path = _REPO / paths[0]
+    assert config_path.exists(), f"{paths[0]} is missing"
+
+    yaml = config_path.read_text(encoding="utf-8")
+    assert "module-name: 'sniffio'" in yaml
+    assert "'sniffio._tests'" in yaml
+
+
+def test_local_package_configuration_carries_valid_checksums(tmp_path):
+    """Every ``- module-name:`` line of the file must carry a valid checksum.
+
+    Nuitka reads a user package configuration by *merging* it into the
+    configuration it already has for the same module, and it verifies that merge
+    against a checksum kept on the ``- module-name:`` line
+    (``Nuitka: Detected 1 module(s) with mismatching checksum in ...``). A line
+    without one -- or one that no longer matches after the rule below it is
+    edited -- is exactly the mistake this file is one edit away from, and the
+    warning it produces says nothing about *why* the build still compiles the
+    tests. Nuitka's own tool for this
+    (``nuitka/format/YamlChecker.py:checkOrUpdateChecksum``) is what is used here,
+    so the value it computes and the value Nuitka verifies are the same by
+    construction; a *copy* of the file is checked, because the tool rewrites the
+    file in place.
+    """
+    config_path = _REPO / "nuitka-package.config.yml"
+
+    checker = pytest.importorskip(
+        "nuitka.format.YamlChecker",
+        reason="Nuitka is a dev dependency; see requirements-dev.txt",
+    )
+
+    copy = tmp_path / config_path.name
+    copy.write_text(config_path.read_text(encoding="utf-8"), encoding="utf-8")
+    checker.checkOrUpdateChecksum(
+        filename=str(copy), update=True, logger=logging.getLogger("checksum-check")
+    )
+
+    assert copy.read_text(encoding="utf-8") == config_path.read_text(encoding="utf-8")
+
+
 def test_nuitka_is_declared_as_a_dev_dependency():
     """``make release`` must not fail for someone who followed the docs."""
     lines = (_REPO / "requirements-dev.txt").read_text(encoding="utf-8").splitlines()
     packages = {
-        line.split("==")[0].strip() for line in lines if line and line[0] != "#"
+        line.split("==")[0].split("[")[0].strip()
+        for line in lines
+        if line and line[0] != "#"
     }
     assert "nuitka" in packages
     # Nuitka's onefile mode rewrites the executable's RPATH with patchelf on Linux.

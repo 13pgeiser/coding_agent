@@ -104,6 +104,24 @@ check: lint ty test
 #                         dies on the first completion with
 #                         ``ModuleNotFoundError: No module named
 #                         'openai.resources.chat.chat'``.
+#   --nofollow-import-to   the *test code that ships with* the dependencies above.
+#                         ``--include-package`` is blunt: it takes every submodule
+#                         of a package, and several of those distributions carry
+#                         their test suite inside it, so each one reached
+#                         ``pytest`` or ``unittest`` -- which is what Nuitka's
+#                         anti-bloat plugin warns about (compiling a test framework
+#                         only to report it is exactly the bloat the plugin exists
+#                         to prevent). A pattern matches a module *and everything
+#                         below it*, so one ``sniffio._tests`` drops the whole of
+#                         sniffio's test suite. These are the names Nuitka's own
+#                         package configuration does not know (``regex``'s and
+#                         ``certifi``'s tests are covered there; see
+#                         docs/release.md).
+#   --user-package-configuration-file
+#                         the local package configuration: the same exclusion, in
+#                         the format Nuitka ships for the packages it knows, as a
+#                         second, independent guard (see
+#                         ``nuitka-package.config.yml`` and docs/release.md).
 release: $(VENV)/bin/python
 	rm -rf $(DIST_DIR)
 	PATH="$(abspath $(VENV)/bin):$(PATH)" \
@@ -131,7 +149,11 @@ release: $(VENV)/bin/python
 		--include-package=urllib3 \
 		--include-package=requests \
 		--include-package=truststore \
-		--include-package=coding_agent
+		--include-package=coding_agent \
+		--nofollow-import-to=anyio.pytest_plugin \
+		--nofollow-import-to=sniffio._tests \
+		--nofollow-import-to="*.tests" \
+		--user-package-configuration-file=nuitka-package.config.yml
 	# Nuitka leaves its build tree (C sources, objects, the packed blob -- a few
 	# hundred MB for this agent) beside the artifact, so only the binary is kept.
 	rm -rf $(DIST_DIR)/main.build $(DIST_DIR)/main.dist $(DIST_DIR)/main.onefile-build

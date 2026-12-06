@@ -129,10 +129,18 @@ def test_read_interactive_prompt_strips_whitespace(monkeypatch):
     assert cli.read_interactive_prompt() == "hello"
 
 
-def test_cli_reports_whether_it_runs_from_the_binary():
+def test_cli_reports_whether_it_runs_from_the_binary(monkeypatch):
     """``main.py`` uses this to tell a compiled binary from ``python main.py``.
 
-    From source the entry module *is* ``__main__``, so the check is false and the
-    interpreter handling a released binary needs (see ``main.py``) never runs.
+    The check is on ``sys.argv[0]`` -- the executable's own path, which is what
+    Nuitka passes to the compiled entry point -- and not on ``__name__``: this
+    module is imported under its own name, so the *entry* module is ``__main__``
+    and the old ``__name__ == "__main__"`` test was false in the binary too,
+    which made ``coding-agent -c ...`` start the agent instead of running the
+    snippet (see ``tests/test_binary.py::test_binary_runs_python_snippets``).
     """
+    monkeypatch.setattr(cli.sys, "argv", ["/tmp/main.py"])
     assert cli.is_binary() is False
+
+    monkeypatch.setattr(cli.sys, "argv", ["/opt/bin/coding-agent"])
+    assert cli.is_binary() is True

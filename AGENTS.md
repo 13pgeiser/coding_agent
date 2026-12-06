@@ -851,12 +851,24 @@ coding_agent/
 Schemas and implementations are split from the loop, and proxy settings are
 isolated in `config.py`, so each concern can be changed independently.
 
+`cli.py` also holds `is_binary()`, the flag `main.py` uses to keep the released
+binary usable as an interpreter (`coding-agent -c ...`, `coding-agent script.py`;
+see *Release build*). It is a check on `sys.argv[0]`, on purpose: it used to be
+`__name__ == "__main__"`, which is never true for `coding_agent.cli` -- the module
+is imported under its own name, so the *entry* module is `__main__` -- and the
+binary therefore handed every `-c` argument back to the agent instead of running
+it.
+
 - `Makefile` — venv bootstrap + run/lint/ty/test wrapper (`make run` / `make
   test` / `make coverage` / `make check`), plus the `make release` recipe that
   compiles the one-file binary (see *Release build*).
 - `main.py` — the repo entry point *and* the entry point that gets compiled into
   the release binary; it keeps a compiled binary usable as an interpreter
   (`coding-agent -c ...`), so the build can be inspected (see *Release build*).
+- `nuitka-package.config.yml` — the build's own Nuitka package configuration: the
+  anti-bloat rule that keeps `sniffio`'s shipped test suite (and the `pytest` it
+  imports) out of the binary, in the format Nuitka uses for packages it knows
+  (see *Release build*).
 - `docs/release.md` — the release build in full: what the binary is, why each
   Nuitka flag is there, and what is expected of it.
 
@@ -908,6 +920,31 @@ What the recipe does, and the traps it sidesteps (the full version is in
   `anyio`, `sniffio`, `httpcore2`, `httpx2`, `h11`, `idna`, `urllib3`, `requests`,
   `truststore`) is listed too, so the whole graph is compiled rather than left to
   import-time discovery.
+- **`--nofollow-import-to=...` keeps the *test code of those dependencies* out of
+  the binary.** `--include-package` takes every submodule of a package, and
+  several of them ship their test suite inside the distribution, so each one
+  reached `pytest` or `unittest` -- which is what Nuitka's anti-bloat plugin
+  reports (`anti-bloat: Undesirable import of 'pytest' in
+  'sniffio._tests.test_sniffio'`, see
+  <https://nuitka.net/info/unwanted-module.html>): a whole test framework
+  compiled into the artifact only to produce a warning, and a slower build for a
+  file that never runs. Nuitka's own package configuration already drops
+  `regex`'s and `certifi`'s tests; the recipe names the ones it does not know
+  about (`anyio.pytest_plugin`, `sniffio._tests`, `*.tests`). A pattern matches a
+  module **and everything below it**, which is why the one name
+  `sniffio._tests` is enough for the whole of sniffio's test suite -- and why
+  `*.tests` covers `certifi.tests`, `regex.tests` and anything else added later.
+  The warning is answered by *excluding* the tests, never by muting it --
+  `--noinclude-pytest-mode=allow` or `--nowarn-mnemonic=unwanted-module` would
+  keep compiling pytest, and `tests/test_binary.py` asserts neither is used.
+- **`--user-package-configuration-file=nuitka-package.config.yml`** holds the same
+  exclusion in the form Nuitka itself uses -- an `anti-bloat` / `no-auto-follow`
+  rule for `sniffio` -- so the exclusion is written twice: once as the option that
+  provably works, once in Nuitka's package-configuration format (the entry a
+  contribution to Nuitka would add for `sniffio`). Both are kept because they are
+  independent guards on the same file, and `tests/test_binary.py` checks the
+  recipe names both, that the file's checksum is the one Nuitka computes for it,
+  and that neither mutes the warning.
 - **Nuitka's build tree is deleted after the build** (`dist/main.build`,
   `dist/main.onefile-build` — a few hundred MB of C sources and objects), so
   `dist/` holds the artifact alone. Both `dist/` and `build/` are gitignored and
@@ -925,3 +962,11 @@ patched): the tests stand a minimal stub up on that port when nothing listens
 there, and use the real proxy when something does. They **skip themselves** until
 `dist/coding-agent` exists, so `make check` stays a fast run that needs no
 toolchain; `make release` is what produces the thing they test.
+
+The same file also checks the *recipe*, which needs no binary: that the
+`--nofollow-import-to` exclusions of the dependency test code are still there,
+that the recipe points Nuitka at `nuitka-package.config.yml` (with the `sniffio`
+rule in it, and a checksum Nuitka accepts for it), and that no option mutes the
+anti-bloat warning instead of fixing it. Note that `_run` above feeds the binary
+an **empty** prompt by default -- a test that does not care what is typed must
+never become a full agent run against the real proxy on that port.

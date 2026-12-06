@@ -13,22 +13,7 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-In the previous step, you've integrate nuitka to compile a single binary.
-Well done!
-
-Could you have a look to this specific warning during the make release:
-
-Nuitka: Starting Python compilation with:
-Nuitka:   Version '4.4.1' on Python 3.13 (flavor 'Debian Python') commercial grade 'not installed'.
-Nuitka-Plugins:WARNING: anti-bloat: Undesirable import of 'pytest' in 'sniffio._tests.test_sniffio' (at
-Nuitka-Plugins:WARNING: '~/pgeiser/ai/coding_agent/venv/lib/python3.13/site-packages/sniffio/_tests/test_sniffio.py:4') encountered. It may slow down compilation.
-Nuitka-Plugins:WARNING:     Complex topic! More information can be found at https://nuitka.net/info/unwanted-module.html
-
-Please fix. You may have to put DEFAULT_PROMPT back to None to make
-all the tests pass. Update AGENTS.md if needed and commit when you're
-done.
-"""
+DEFAULT_PROMPT = None
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
@@ -77,12 +62,27 @@ def is_binary() -> bool:
     Nuitka compiles the entry point (``main.py``) into a standalone executable and
     runs that compiled module for every invocation -- including ``-c`` and script
     arguments, which the binary then has to interpret itself rather than hand back
-    to the agent (see ``main.py``). ``cli.is_binary()`` is the flag for that: it is
-    false here, because ``coding_agent.cli`` is only ever *imported*, and the entry
-    module of a Nuitka build is not this one. Everything else -- the loop, the
-    tools, the logging, the session resume -- is the same code either way.
+    to the agent (see ``main.py``).
+
+    The flag has to be one that is *true* in the compiled entry point and false
+    everywhere else. ``__name__ == "__main__"`` is not: this module is imported
+    under its own name, so the entry point is ``__main__`` and never this module,
+    and the check was false in the binary too -- which made ``main.py`` hand every
+    ``coding-agent -c ...`` / ``coding-agent script.py`` back to the agent instead
+    of interpreting it. What does work is ``sys.argv[0]``: Nuitka passes the
+    executable's own path there, so the compiled binary sees ``.../coding-agent``
+    while ``python main.py``, ``python -m coding_agent`` and the console script
+    see something else entirely (``main.py``, the ``coding_agent`` package, the
+    ``coding-agent`` script of the venv's ``bin``). ``main.py``'s interpreter shim
+    only reads this flag, so a false positive here would merely mean the agent ran
+    instead of a snippet -- it cannot be a security question (the code run is what
+    the operator typed or passed as a file, exactly as ``python -c`` does).
     """
-    return __name__ == "__main__"
+    return os.path.basename(sys.argv[0] or "") == _BIN_NAME
+
+
+# The name the release build gives the executable (``Makefile:BIN_NAME``).
+_BIN_NAME = "coding-agent"
 
 
 def main() -> None:

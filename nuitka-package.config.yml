@@ -1,0 +1,47 @@
+# Nuitka package configuration for this build (used by `make release`, see
+# `docs/release.md`).
+#
+# Nuitka reads this file through the recipe's
+# ``--user-package-configuration-file=nuitka-package.config.yml``. It is the same
+# format as the configurations that ship with Nuitka -- see
+# <https://nuitka.net/user-documentation/package-configuration.html> -- so this
+# entry is what a contribution to Nuitka would add: an anti-bloat rule saying that
+# ``sniffio``'s own tests are not part of a program that only calls ``sniffio``.
+#
+# Why the file exists at all:
+#
+# ``--include-package=<name>`` -- which `make release` needs for every dependency
+# the agent reaches *dynamically* (the OpenAI SDK's lazy ``__getattr__``,
+# tiktoken's runtime-loaded BPE file) -- forces Nuitka to take the *whole*
+# package, submodules and all. ``sniffio`` ships its test suite inside the
+# distribution as ``sniffio/_tests/test_sniffio.py``, and that file imports
+# ``pytest``, so the build compiled a test framework into the binary only to
+# report Nuitka's anti-bloat warning about it:
+#
+#     anti-bloat: Undesirable import of 'pytest' in 'sniffio._tests.test_sniffio'
+#
+# (https://nuitka.net/info/unwanted-module.html). Nuitka ships no configuration
+# for ``sniffio`` -- ``regex``, ``certifi`` and dozens of other packages are
+# covered there -- so the rule is written here, in the format it would take
+# upstream.
+#
+# The same exclusion is also given to Nuitka as ``--nofollow-import-to=sniffio._tests``
+# (a pattern matches a module and everything below it). Both are kept on purpose:
+# the option is the exclusion Nuitka reports back when it honours it
+# (``Not allowed to include module 'sniffio._tests' due to ...``), while this rule
+# is the one written the way Nuitka's own package configuration writes it, so the
+# bloat is prevented even if that option is ever dropped from the recipe.
+#
+# ``tests/test_binary.py`` checks that this rule is here, that the recipe points
+# Nuitka at this file, and that the checksum below is the one Nuitka computes for
+# the rule (a stale one makes Nuitka complain about the file instead of loading it
+# silently -- ``Detected 1 module(s) with mismatching checksum``). Nuitka's own
+# tool for it is ``python -c 'from nuitka.format.YamlChecker import
+# checkOrUpdateChecksum; checkOrUpdateChecksum("nuitka-package.config.yml", True, None)'``,
+# which rewrites this file in place.
+
+- module-name: 'sniffio' # checksum: bd26e031
+  anti-bloat:
+    - description: 'the tests shipped inside sniffio are not part of this build'
+      no-auto-follow:
+        'sniffio._tests': 'ignore'
