@@ -11,76 +11,10 @@ import sys
 
 from . import logger, run_agent
 
-# ``None`` (the default) means the user types the prompt interactively at
-# startup; a non-None string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-phoenix@ai350:~/pgeiser/ai/coding_agent$ make run
-./venv/bin/python main.py
-───────────────────────────────────────────────────────────────────────────────────── Coding Agent ──────────────────────────────────────────────────────────────────────────────────────
-Proxy model: /models/gguf/Qwen4-35B-A3B-Q4_K_M.gguf
-Proxy context window: 1048576 tokens
-Traceback (most recent call last):
-  File "/home/phoenix/pgeiser/ai/coding_agent/main.py", line 10, in <module>
-    main()
-    ~~~~^^
-  File "/home/phoenix/pgeiser/ai/coding_agent/coding_agent/cli.py", line 94, in main
-    run_agent(prompt)
-    ~~~~~~~~~^^^^^^^^
-  File "/home/phoenix/pgeiser/ai/coding_agent/coding_agent/agent.py", line 334, in run_agent
-    message, reasoning, usage = _run_completion(
-                                ~~~~~~~~~~~~~~~^
-        console, messages, reasoning_effort, model, step_no=step + 1
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "/home/phoenix/pgeiser/ai/coding_agent/coding_agent/agent.py", line 944, in _run_completion
-    stream = client.chat.completions.create(**create_kwargs)
-  File "/home/phoenix/pgeiser/ai/coding_agent/venv/lib/python3.13/site-packages/openai/_utils/_utils.py", line 298, in wrapper
-    return func(*args, **kwargs)
-  File "/home/phoenix/pgeiser/ai/coding_agent/venv/lib/python3.13/site-packages/openai/resources/chat/completions/completions.py", line 1611, in create
-    return self._post(
-           ~~~~~~~~~~^
-        "/chat/completions",
-        ^^^^^^^^^^^^^^^^^^^^
-    ...<53 lines>...
-        stream_cls=Stream[ChatCompletionChunk],
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "/home/phoenix/pgeiser/ai/coding_agent/venv/lib/python3.13/site-packages/openai/_base_client.py", line 1474, in post
-    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))
-                           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/home/phoenix/pgeiser/ai/coding_agent/venv/lib/python3.13/site-packages/openai/_base_client.py", line 1248, in request
-    raise self._make_status_error_from_response(err.response) from None
-openai.InternalServerError: Error code: 500 - 
-------------
-While executing CallExpression at line 100, column 24 in source:
-...low', 'off') -%}↵    {{- raise_exception('Unexpected reasoning effort ' ~ reason...
-                                           ^
-Error: Jinja Exception: Unexpected reasoning effort medium. Supported efforts are xhigh, high, low and off.
-make: *** [Makefile:31: run] Error 1
-phoenix@ai350:~/pgeiser/ai/coding_agent$
+# ``None`` (the default) means the prompt is read interactively at startup (see
+# ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
+DEFAULT_PROMPT = None
 
----
-
-Reasoning "medium" is fine for Ornith 1.5 but it's not supported at all
-for qwen4 35b. Please try to to check if the reasoning in the config
-is supported by the model at startup before sending it.
-If it's not supported, a warning should be printed and
-processing should continue (not stopping like now) with the default
-reasoning of the model.
-
-I've done a ugly hack in the meantime in agent.px:252 to let you run.
-The log above has been created without the hack (the hack hides the
-issue).
-
-While you're at it, please document MAX_CONTEXT (and check the
-implementation). I've added to lower the limit (qwen4 can reach 1M token).
-
-You may have to put DEFAULT_PROMPT back to None to make
-all the tests pass. Update AGENTS.md if needed and commit when you're
-done.
-"""
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "

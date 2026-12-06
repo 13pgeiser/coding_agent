@@ -12,6 +12,7 @@ from .cli import DEFAULT_PROMPT, main
 from .config import (
     BASE_URL,
     COMPACT_MARGIN,
+    MAX_CONTEXT,
     MAX_RETRIES,
     MAX_STEPS,
     MODEL,
@@ -24,6 +25,8 @@ from .config import (
     client,
 )
 from .proxy import (
+    is_unsupported_effort,
+    probe_reasoning_efforts,
     resolve_max_context,
     resolve_model,
     resolve_reasoning_effort,
@@ -37,6 +40,7 @@ __all__ = [
     "BASE_URL",
     "COMPACT_MARGIN",
     "DEFAULT_PROMPT",
+    "MAX_CONTEXT",
     "MAX_RETRIES",
     "MAX_STEPS",
     "MODEL",
@@ -53,8 +57,10 @@ __all__ = [
     "client",
     "count_tokens",
     "execute_tool",
+    "is_unsupported_effort",
     "load_session",
     "main",
+    "probe_reasoning_efforts",
     "resolve_max_context",
     "resolve_model",
     "resolve_reasoning_effort",

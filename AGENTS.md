@@ -71,12 +71,12 @@ Test layout:
 ```
 tests/
 ├── conftest.py         # shared fixtures (e.g. the tool-call builder)
-├── test_agent.py       # the tool-calling loop (stubbed client), incl. the compaction it must survive
+├── test_agent.py       # the tool-calling loop (stubbed client), incl. the compaction it must survive and the reasoning-effort negotiation
 ├── test_compaction.py  # compaction: scoring, trim/summarize, and every proxy failure the fallback must survive
 ├── test_config_cli.py  # proxy config + CLI prompt assembly (incl. interactive prompt)
 ├── test_impl.py        # each tool implementation + shared helpers
 ├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
-├── test_proxy.py       # proxy discovery (context window, model, reasoning support / effort)
+├── test_proxy.py       # proxy discovery (context window, model, reasoning support / effort, incl. effort probing)
 ├── test_session.py     # session resuming (checkpoints, replay/resume, corrupt / mismatched files)
 ├── test_tokenizer.py   # precise token counting
 └── test_tools.py       # execute_tool dispatch + tool schema shapes
@@ -190,7 +190,9 @@ model's *reasoning* never blur together:
 - **The final answer** (the model's closing, tool-call-free turn) is shown in
   its own titled panel.
 - **Proxy discovery** (context window / reasoning support) is printed as
-  dimmed `[dim]…[/dim]` status lines up front.
+  dimmed `[dim]…[/dim]` status lines up front; a reasoning effort the model does
+  not support is reported as a yellow `Warning` line (and never stops the run --
+  see *Reasoning effort* under *Model discovery*).
 
 Console markup (`[b]`, `[dim]`, etc.) and Rich panels are produced directly;
 pytest's `capsys` capture strips the markup tags, so tests assert on the plain
@@ -214,7 +216,8 @@ What is logged:
 
 - session start (working directory + full prompt) and session end/abort;
 - proxy discovery (exposed models, resolved model, context window, reasoning
-  support, resolved reasoning effort);
+  support, the reasoning-effort probe results, and the resolved effort --
+  including a configured effort that was not supported);
 - every completion request (model, message count, `stream_options` state) and
   what the proxy reported back (usage, finish reason, `stream_options`
   fallback);
@@ -379,7 +382,7 @@ that are not valid JSON either. Neither case crashes the loop:
   an empty turn (retried up to `MAX_EMPTY_TURNS`, then what the model produced
   is shown as the answer).
 
-**Tool output is bounded to `config.py:OUTPUT_MARGIN` (default `8192` tokens).**
+**Tool output is bounded to `config.py:OUTPUT_MARGIN` (default `16384` tokens).**
 Any of the eleven tools can produce an output larger than the compaction
 budget (an unbounded `grep`, a whole large file via `read_file`, a chatty
 `run_shell`), and compaction can only drop the *older* turns (the replay-valid
@@ -402,9 +405,24 @@ full. Tool *errors* (never large) pass through unbounded.
 The loop talks to a proxy whose **context window** (in tokens) is discovered
 once up front via `coding_agent/proxy.py:resolve_max_context`, which prefers
 the OpenAI-standard `context_window` field, then `max_model_len` (the field
-vLLM-style proxies expose), then falls back to llama.cpp's `meta.n_ctx`.
+vLLM-style proxies expose), then llama.cpp's `meta.n_ctx`, and finally
+`meta.n_ctx_train` (the model's *trained* window, which llama.cpp reports for a
+model loaded with a smaller `n_ctx`; the loaded window wins when both are
+present, since that is the budget the server honours).
 (A model exposing none of them is a hard error, not a guessed default -- the
 budget must be the proxy's real one.)
+
+`config.py:MAX_CONTEXT` is an **upper bound on that discovered window**, not a
+second source for it: the loop uses `min(discovered, MAX_CONTEXT)`, so it can
+only make the budget *smaller*, never invent a window the proxy did not report
+(`None` / `0` disables the cap and runs against the full discovered window).
+The default is `262144` (256K): llama.cpp models routinely report huge windows
+(Qwen4-35B reaches 1048576, and llama.cpp reports the *loaded* `n_ctx` first),
+and letting the conversation grow to a million tokens is slow to serve, heavy on
+KV cache, and -- when the server was started with a smaller `--ctx-size` -- not
+what the server will actually honour. It is a cap only: the loop still compacts
+at `MAX_CONTEXT - COMPACT_MARGIN` and every tool result stays bounded by
+`OUTPUT_MARGIN`.
 
 Token counts use [`tiktoken`](https://github.com/openai/tiktoken) — OpenAI's
 byte-level BPE tokenizer — via `coding_agent/tokenizer.py:count_tokens`, so the
@@ -420,7 +438,7 @@ spent it compacts (compressing older turns) before requesting the next step.
   `32768`). While under it the loop runs without interruption; once spent it
   compacts before the next step.
 - **Tool-output margin** is a separate, much smaller budget, `config.py:OUTPUT_MARGIN`
-  (default `8192`): every tool result is bounded to it before it is fed back to
+  (default `16384`): every tool result is bounded to it before it is fed back to
   the model, so any single result always fits in the context window and is
   always something compaction could still protect (see *Robustness*). This is
   why the loop never re-uses `COMPACT_MARGIN` for that check.
@@ -556,15 +574,44 @@ resolved model too). The resolved model name is printed to the console as a
 dim `[dim]Proxy[/dim]` status line up front, so you always see which model the
 loop locked onto.
 
-**Reasoning effort** is likewise discovered, not assumed. The loop sends
-`reasoning_effort` (from `config.py:REASONING_EFFORT`, default `"medium"`) only
-when the resolved model reports reasoning support -- a top-level
-`supports_reasoning` flag, or an advertised effort list such as vLLM-style
-`capabilities.reasoning_efforts` (an advertised list *is* the advertisement).
-When the proxy enumerates the efforts it accepts, the configured level is sent
-only if it is one of them: a model whose chat template rejects a level (e.g.
-one accepting only `xhigh/high/low/off`) fails *every* completion, so a
-non-accepted preference falls back to the model's strongest advertised effort.
+**Reasoning effort** is likewise discovered, not assumed -- and it is *checked
+before it is ever sent*, because a level the model's chat template rejects fails
+*every* completion (i.e. the whole run). `coding_agent/proxy.py:resolve_reasoning_effort`
+returns the level the loop sends, or `None` when no effort may be sent at all:
+
+- `config.py:REASONING_EFFORT` (default `"medium"`) is only a **preference**;
+- a model that advertises the efforts it accepts (a top-level
+  `supports_reasoning` flag, or a list such as vLLM-style
+  `capabilities.reasoning_efforts` / `supported_reasoning_efforts`) is checked
+  against that list -- the preference is used when it is one of them, otherwise
+  the model's **strongest advertised effort** (the last entry the proxy lists,
+  skipping the `none` sentinel);
+- a model that advertises **no list** is *probed* instead of being sent the
+  preference blind (`proxy.py:probe_reasoning_efforts`): each candidate level is
+  sent as a tiny throw-away completion (at most four) and the first one the proxy
+  does not reject is used. This is the llama.cpp case -- its `/v1/models` reports
+  nothing about reasoning, and its chat template raises on an unknown effort
+  (`Unexpected reasoning effort medium. Supported efforts are xhigh, high, low
+  and off.`), reported as a **500**, so the levels it names in that message are
+  parsed and the strongest usable one is the fallback. A model that advertises
+  nothing about reasoning is probed once with `low` for the same reason: a
+  template that *requires* a level fails every completion when none is sent;
+- anything else -- a failure unrelated to the effort (an unrelated 5xx, a
+  connection reset, a timeout), or a model that rejects every probed level --
+  means **no effort is sent** and the model runs with its own default reasoning.
+  An unrelated failure is never read as "this level is unsupported": probing
+  stops and nothing is trusted;
+- when what the loop ends up sending is **not** the configured preference, the
+  loop prints a `[yellow]Warning[/yellow]` line naming the configured level, the
+  model and what it will use instead, and **continues** -- an unsupported effort
+  is a configuration mismatch, not a reason to stop.
+
+A proxy that only refuses the level once a *real* conversation is sent (rather
+than at startup) is covered too: `_run_completion` recognises that rejection
+(`proxy.is_unsupported_effort`, matching both the SDK's 4xx message and
+llama.cpp's template 500), retries the same request once without the parameter,
+prints the same warning, and sets `agent.last_reasoning_effort_dropped` so the
+loop stops sending an effort for every remaining step.
 
 ## Structure
 

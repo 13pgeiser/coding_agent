@@ -26,16 +26,39 @@ API_KEY = "ignored-locally"
 MODEL: str | None = None
 
 # Reasoning effort for models that expose it (e.g. OpenAI o-series / dedicated
-# reasoning models). Sent to the proxy only when the model reports that it
-# supports reasoning and the level is one the proxy accepts -- see
-# ``coding_agent.proxy.resolve_reasoning_effort`` -- so that non-reasoning
-# models never receive an unsupported parameter, and a model whose chat
-# template rejects the level (e.g. one that only accepts xhigh/high/low/off)
-# does not fail every completion: a non-accepted preference falls back to the
-# model's strongest advertised effort. ``"medium"`` is a balanced default
-# between depth and speed.
+# reasoning models).
+#
+# This is only a *preference*: the level actually sent is negotiated with the
+# proxy at startup (see ``coding_agent.proxy.resolve_reasoning_effort``), which
+# sends it only when it can be verified as supported -- from the efforts the
+# model advertises (``reasoning_efforts`` / ``supported_reasoning_efforts``) or,
+# when the model advertises none, by probing the model with a throw-away
+# completion. A model whose chat template rejects the level (e.g. Qwen4-35B,
+# whose template accepts only xhigh/high/low/off and refuses an absent level)
+# would fail *every* completion, so instead of sending it blind the loop falls
+# back to a level the model accepts, or sends no effort at all and lets the model
+# use its own default -- warning the operator rather than stopping the run.
+# ``"medium"`` is a balanced default between depth and speed.
 REASONING_EFFORT = "medium"
 
+# Upper bound (in tokens) on the context window the loop will use, or ``None`` /
+# ``0`` to use whatever the proxy reports with no cap.
+#
+# The proxy's real window is discovered at startup
+# (``coding_agent.proxy.resolve_max_context``) and this is applied as a *cap* on
+# top of it -- ``min(discovered, MAX_CONTEXT)`` -- so it can only ever make the
+# budget smaller, never invent one the proxy did not report. Set it when a model
+# is trained for a huge window but you want the loop to work inside a smaller
+# one: llama.cpp models routinely report an ``n_ctx`` of 1M tokens (Qwen4-35B
+# reaches 1048576), which means the loop would happily let the conversation grow
+# to a size that is slow to serve, expensive in KV cache, and -- on a server
+# started with a smaller ``--ctx-size`` -- not what the server will honour.
+#
+# It is *not* the compaction trigger: the loop still compacts at
+# ``MAX_CONTEXT - COMPACT_MARGIN`` (see ``COMPACT_MARGIN``), and every tool
+# result stays bounded by ``OUTPUT_MARGIN``. Set to 262144 (256K) so a model with
+# a million-token window is used at a sane, fast budget; set it to ``None`` to
+# run against the full window the proxy reports.
 MAX_CONTEXT = 262144
 
 # Upper bound on agent steps (one LLM round-trip + its tool executions each).
@@ -99,8 +122,9 @@ COMPACT_MARGIN = 32768
 # runaway output (an unbounded grep, a whole large file via read_file, a
 # chatty run_shell) wedge the agent, an over-budget result is discarded and
 # the model gets a clear error message saying how big it was and how to retry
-# with a smaller, more targeted call. Set to 8192 so even the largest single
-# result stays a small fraction of a typical context window.
+# with a smaller, more targeted call. Set to 16384 so even the largest single
+# result stays a small fraction of a typical context window (while remaining
+# well under COMPACT_MARGIN, which is the invariant that matters).
 OUTPUT_MARGIN = 16384
 
 # Upper bound (seconds) on how long a single proxy request may block before it

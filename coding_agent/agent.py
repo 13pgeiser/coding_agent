@@ -80,6 +80,12 @@ from .tools import TOOLS, execute_tool
 # then falls back to counting locally instead of failing every step.
 _STREAM_USAGE_ENABLED = True
 
+# Set by ``_run_completion`` when the proxy rejects the ``reasoning_effort`` it
+# was given: that request is retried once without the parameter, and the loop
+# reads this flag right after the call so it stops sending an effort for every
+# remaining step (the model's own reasoning setting is used instead).
+last_reasoning_effort_dropped = False
+
 # The ``finish_reason`` the proxy reported for the last completion (e.g.
 # ``"stop"``, ``"length"``). Set by ``_run_completion`` and read by the loop
 # right after each call: ``"length"`` means the model was cut off mid-response
@@ -244,16 +250,32 @@ def run_agent(
             )
             logger.log(f"proxy context window: {max_context} tokens")
 
-            # Resolve the reasoning effort for this model: ``None`` when the
-            # model does not support reasoning (sending it then would be
-            # unsupported), and a level the model actually accepts -- the
-            # configured ``REASONING_EFFORT`` only when the proxy advertises
-            # it, otherwise the model's strongest advertised effort (see
+            # Resolve the reasoning effort for this model *before* anything is
+            # sent: ``None`` when the model does not support reasoning, and --
+            # whenever the configured ``REASONING_EFFORT`` cannot be verified as
+            # supported -- a level the model accepts, or no effort at all (see
             # ``coding_agent.proxy.resolve_reasoning_effort``). Sending a level
-            # the model's chat template rejects fails *every* completion, so
-            # the effort must match what the proxy exposes.
+            # the model's chat template rejects fails *every* completion, so the
+            # check happens here, at startup, and the run continues with the
+            # model's own reasoning setting instead of aborting.
             reasoning_effort = proxy.resolve_reasoning_effort(model, REASONING_EFFORT)
-            reasoning_effort = 'low' # ugly hack
+            configured = (REASONING_EFFORT or "").strip().lower()
+            resolved = (reasoning_effort or "").strip().lower()
+            if configured and resolved != configured:
+                # The configured effort is not what will be sent: warn the
+                # operator (on the console and in the log) rather than silently
+                # overriding their configuration, but never stop the run.
+                using = f"{reasoning_effort!r}" if reasoning_effort else "none"
+                console.print(
+                    f"[yellow]Warning[/yellow]: reasoning effort "
+                    f"{REASONING_EFFORT!r} is not supported by "
+                    f"[b]{model}[/b]; continuing with {using} "
+                    "(the model's own reasoning setting)."
+                )
+                logger.log(
+                    f"configured reasoning effort {REASONING_EFFORT!r} is not "
+                    f"supported by {model}; continuing with {using}"
+                )
             if reasoning_effort:
                 console.print(
                     f"[dim]Proxy[/dim] reasoning effort: [b]{reasoning_effort}[/b]"
@@ -339,6 +361,21 @@ def run_agent(
             message, reasoning, usage = _run_completion(
                 console, messages, reasoning_effort, model, step_no=step + 1
             )
+            # The proxy may still reject the effort we negotiated for it (a
+            # template that only checks a level once a real conversation is
+            # sent): ``_run_completion`` then retries the same request without
+            # it and reports the drop, so the loop keeps the model's own
+            # reasoning setting instead of failing every remaining step.
+            if reasoning_effort and last_reasoning_effort_dropped:
+                # Tell the operator too: their configured effort was refused by
+                # the model after all, and the run is going on without one.
+                console.print(
+                    f"[yellow]Warning[/yellow]: the model refused the reasoning "
+                    f"effort [b]{reasoning_effort}[/b]; continuing with none "
+                    "(the model's own reasoning setting)."
+                )
+                logger.log(f"step {step + 1}: continuing without a reasoning effort")
+                reasoning_effort = None
             # ``_run_completion`` records the proxy's finish reason for this
             # completion (``last_finish_reason``); capture it here so the loop
             # can spot a response that was cut off mid-way (``"length"``).
@@ -922,8 +959,17 @@ def _run_completion(
     locally. If the proxy rejects the ``stream_options`` parameter outright,
     the request is retried once without it, and :data:`_STREAM_USAGE_ENABLED`
     is disabled for every later step so usage falls back to local counting.
+
+    The same safety net covers the ``reasoning_effort``: a proxy that rejects the
+    level anyway (its chat template only checks it once a real conversation is
+    sent) gets this request retried once without the parameter, and
+    :data:`last_reasoning_effort_dropped` is set so the loop stops sending an
+    effort for every remaining step -- the model's own reasoning setting is used
+    instead of the run failing at every step.
     """
-    global _STREAM_USAGE_ENABLED
+    global _STREAM_USAGE_ENABLED, last_reasoning_effort_dropped
+
+    last_reasoning_effort_dropped = False
 
     create_kwargs: dict = {
         "stream": True,
@@ -948,9 +994,31 @@ def _run_completion(
     try:
         stream = client.chat.completions.create(**create_kwargs)
     except APIError as e:
+        # The reasoning effort is the one parameter whose rejection is worth
+        # recovering from *inside* the step: the level is negotiated at startup
+        # (see ``coding_agent.proxy.resolve_reasoning_effort``), but a chat
+        # template can still refuse it once a real conversation is sent -- and
+        # then every step would fail. Retry this request without the parameter
+        # and tell the loop (``last_reasoning_effort_dropped``) to stop sending
+        # one, so the run continues on the model's own reasoning setting.
+        if "reasoning_effort" in create_kwargs and proxy.is_unsupported_effort(e):
+            last_reasoning_effort_dropped = True
+            logger.log(
+                f"proxy rejected reasoning effort "
+                f"{create_kwargs['reasoning_effort']!r} ({e!s}); retrying without "
+                "it and continuing with the model's own reasoning setting"
+            )
+            console.print(
+                f"[yellow]Warning[/yellow]: the proxy rejected the reasoning "
+                f"effort {create_kwargs['reasoning_effort']!r}; continuing "
+                "without one (the model's own reasoning setting).",
+                style="yellow",
+            )
+            create_kwargs.pop("reasoning_effort", None)
+            stream = client.chat.completions.create(**create_kwargs)
         # Some proxies reject the stream_options parameter; drop it -- for good,
         # since they will keep rejecting it -- and fall back to local counting.
-        if _STREAM_USAGE_ENABLED and "stream_options" in str(e).lower():
+        elif _STREAM_USAGE_ENABLED and "stream_options" in str(e).lower():
             _STREAM_USAGE_ENABLED = False
             logger.log(
                 f"proxy rejected stream_options ({e!s}); retrying without it and "

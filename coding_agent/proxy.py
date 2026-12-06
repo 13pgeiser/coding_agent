@@ -7,7 +7,9 @@ window (in tokens) in a proxy-agnostic way:
 
 * it prefers the OpenAI-standard ``context_window`` field,
 * falls back to the common ``max_model_len`` field,
-* then falls back to llama.cpp's ``meta.n_ctx`` (e.g. ``n_ctx=262144``).
+* then falls back to llama.cpp's ``meta.n_ctx`` (e.g. ``n_ctx=262144``),
+* and finally to ``meta.n_ctx_train``, the model's *trained* window (which
+  llama.cpp reports for models loaded with a smaller ``n_ctx``).
 
 The value is read off the configured model (:data:`coding_agent.config.MODEL`,
 or ``model`` when given) when the proxy exposes it, otherwise off the first
@@ -17,12 +19,29 @@ exposed model -- so the context window can be discovered without having to set
 The model name itself can be discovered too: :func:`resolve_model` returns the
 configured model when the proxy exposes it, or the first exposed model when
 ``config.py:MODEL`` is ``None`` (auto-discovery).
+
+Reasoning support is discovered too -- and, more importantly, the *effort the
+loop sends*: :func:`resolve_reasoning_effort` returns ``None`` (nothing is
+sent) whenever the configured effort cannot be verified as supported, because
+an effort the model's chat template rejects fails *every* completion of the
+run. llama.cpp, for one, does not advertise the levels its template accepts and
+its template raises on an unknown level -- even on an absent one -- so an
+unadvertised preference is negotiated with :func:`probe_reasoning_efforts` (a
+throw-away completion per candidate) instead of being sent blind.
 """
+
+import re
+from typing import cast
+
+from openai import APIStatusError
+from openai.types import ReasoningEffort
 
 from . import logger
 from .config import MODEL, client
 
 __all__ = [
+    "is_unsupported_effort",
+    "probe_reasoning_efforts",
     "resolve_max_context",
     "resolve_model",
     "resolve_reasoning_effort",
@@ -86,17 +105,29 @@ def _context_window_for(model) -> int:
     # plain dict when parsed from JSON, but guard for object-like access too.
     meta = getattr(model, "meta", None)
     if meta is not None:
-        n_ctx = (
-            meta.get("n_ctx")
-            if isinstance(meta, dict)
-            else getattr(meta, "n_ctx", None)
-        )
+
+        def _meta(name: str):
+            return (
+                meta.get(name) if isinstance(meta, dict) else getattr(meta, name, None)
+            )
+
+        n_ctx = _meta("n_ctx")
         if n_ctx is not None:
             return int(n_ctx)
 
+        # ``n_ctx_train`` is the model's *trained* context window, reported by
+        # llama.cpp alongside the ``n_ctx`` the model is currently loaded with
+        # (the two differ when the server was started with ``--ctx-size``).
+        # ``n_ctx`` wins when present -- that is the budget this server will
+        # actually honour -- so this is only the last resort for a model that
+        # reports just one of the two.
+        n_ctx_train = _meta("n_ctx_train")
+        if n_ctx_train is not None:
+            return int(n_ctx_train)
+
     raise RuntimeError(
         f"proxy model {model.id!r} exposes neither 'context_window', "
-        f"'max_model_len' nor 'meta.n_ctx'"
+        f"'max_model_len', 'meta.n_ctx' nor 'meta.n_ctx_train'"
     )
 
 
@@ -195,39 +226,214 @@ def _advertised_efforts(model) -> list | None:
     return [str(e).strip() for e in efforts if str(e).strip()]
 
 
+# The effort names llama.cpp-style chat templates accept, weakest -> strongest,
+# ``none`` last (it disables reasoning rather than being a level of it). Used
+# only as the probe order when the proxy advertises no list of its own.
+_KNOWN_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+# The level used to check whether a model that advertises *nothing* about
+# reasoning still needs one: a level so mild that it is a sane default whenever
+# the template turns out to require an effort (llama.cpp's chat templates raise
+# on an absent one, which fails every completion).
+_KNOBBED_EFFORT = "low"
+
+# How a proxy tells us a ``reasoning_effort`` was rejected. Two shapes are known:
+# the SDK's own 4xx rejection (``reasoning_effort "medium" is not supported by
+# the chat template, supported levels: low, high, xhigh``) and llama.cpp's chat
+# template failure, reported as a 500 whose message quotes the template
+# (``... Unexpected reasoning effort medium. Supported efforts are xhigh, high,
+# low and off.``). Matching the message keeps the detection working for proxies
+# that do not use a 4xx status for it.
+_REJECTED_EFFORT = re.compile(
+    r"reasoning[_ ]effort|unexpected reasoning|not supported by the chat template",
+    re.IGNORECASE,
+)
+_SUPPORTED_LEVELS = re.compile(
+    r"supported (?:levels|efforts|effort levels)\s*(?:are|:)\s*([^\n]+)",
+    re.IGNORECASE,
+)
+
+
+class ReasoningEffortUnsupported(Exception):
+    """The proxy rejected a completion because of the ``reasoning_effort`` sent.
+
+    Carries the proxy's own error message and the effort levels it reported as
+    supported (parsed out of it when it listed them, else ``None``), so the
+    caller can fall back to a level the template does accept instead of failing
+    every step. Deliberately *not* an ``APIStatusError``: the run continues from
+    this point with a different effort, and nothing downstream should mistake it
+    for a proxy failure that has to be surfaced.
+    """
+
+    def __init__(self, message: str, supported: list[str] | None = None):
+        super().__init__(message)
+        self.message = message
+        self.supported = supported
+
+
+def _supported_levels(message: str) -> list[str] | None:
+    """Return the effort levels a proxy's error message lists as supported.
+
+    Understands both listings seen in the wild -- a plain one (``supported levels:
+    low, high, xhigh``) and an English one (``Supported efforts are xhigh, high,
+    low and off``) -- and normalises the names (lower-cased, de-duplicated).
+    Returns ``None`` when the message lists nothing usable.
+    """
+    match = _SUPPORTED_LEVELS.search(message or "")
+    if not match:
+        return None
+    listed = match.group(1).lower().replace(" and ", ", ")
+    levels = [part.strip(" .;\t") for part in listed.split(",")]
+    levels = [level for level in levels if re.fullmatch(r"[a-z]+", level)]
+    return list(dict.fromkeys(levels)) or None
+
+
+def is_unsupported_effort(exc: BaseException) -> bool:
+    """Return whether ``exc`` is a proxy complaint about a ``reasoning_effort``.
+
+    Recognises both the SDK's own 4xx rejection and the 500 a llama.cpp chat
+    template failure arrives as (its message quotes the template, e.g.
+    ``Unexpected reasoning effort medium``). Any other failure -- a 5xx that says
+    nothing about the effort, a connection reset, a timeout -- is *not* evidence
+    about the level and returns ``False``.
+    """
+    message = str(getattr(exc, "message", "") or "")
+    return isinstance(exc, APIStatusError) and bool(_REJECTED_EFFORT.search(message))
+
+
+def _classify_effort_error(exc: BaseException) -> ReasoningEffortUnsupported | None:
+    """Normalise a completion error about ``reasoning_effort``, else ``None``.
+
+    ``None`` means the failure says nothing about the effort (see
+    :func:`is_unsupported_effort`), so it is *not* evidence that the level is
+    unsupported.
+    """
+    message = str(getattr(exc, "message", "") or "")
+    if is_unsupported_effort(exc):
+        return ReasoningEffortUnsupported(message, _supported_levels(message))
+    return None
+
+
+def probe_reasoning_efforts(
+    model: str, candidates: list[str], max_probes: int = 4
+) -> tuple[str | None, list[str] | None]:
+    """Discover which reasoning efforts ``model`` accepts, by probing it.
+
+    Some proxies (llama.cpp among them) neither advertise the levels their chat
+    template accepts nor answer with a useful status code, so the only way to
+    know whether a given effort is supported is to try: each candidate is sent as
+    a tiny throw-away completion and the first one the proxy does *not* reject is
+    accepted.
+
+    Returns ``(effort, supported)``:
+
+    * ``effort`` -- the first accepted candidate, or ``None`` when none was
+      accepted (including when every probe was rejected: then *no* effort may be
+      sent, since the model's template rejects them all);
+    * ``supported`` -- the levels the proxy reported as supported when its
+      rejection message listed them (e.g. ``Supported efforts are xhigh, high,
+      low and off``), else ``None``.
+
+    At most ``max_probes`` candidates are tried, so a model that rejects them all
+    costs a handful of tiny requests at startup rather than one per level. Any
+    *other* proxy failure stops the probing and leaves the caller with nothing it
+    can trust -- the caller then treats that as "send no effort".
+    """
+    supported: list[str] | None = None
+    for candidate in candidates[:max_probes]:
+        try:
+            client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "Reply with the word: ok"}],
+                max_tokens=1,
+                # The candidate is a *proxy-specific* level: the SDK types the
+                # parameter as its own closed literal set, but the whole point of
+                # probing is to try levels outside it (or that the proxy rejects
+                # even though the SDK accepts them), so it is cast here.
+                reasoning_effort=cast(ReasoningEffort, candidate),
+            )
+        except Exception as exc:  # noqa: BLE001 - the proxy is not ours to trust
+            classified = _classify_effort_error(exc)
+            if classified is not None:
+                logger.log(
+                    f"reasoning effort probe: {candidate!r} rejected "
+                    f"({classified.message.strip()[:200]!r})"
+                )
+                if classified.supported:
+                    supported = classified.supported
+                continue
+            logger.log(
+                f"reasoning effort probe: {candidate!r} could not be probed "
+                f"({exc.__class__.__name__}: {exc}); stopping the probe"
+            )
+            return None, supported
+        logger.log(f"reasoning effort probe: {candidate!r} accepted by the proxy")
+        return candidate, supported
+    return None, supported
+
+
 def resolve_reasoning_effort(
     model: str | None = None, preferred: str | None = None
 ) -> str | None:
-    """Return the reasoning effort to send, or ``None`` when none should be sent.
+    """Return the reasoning effort to send, or ``None`` when none can be trusted.
 
-    Returns ``None`` when the model does not support reasoning at all (see
-    :func:`supports_reasoning`). Otherwise the configured ``preferred`` effort
-    (``config.py:REASONING_EFFORT``) is used -- and, when the proxy enumerates
-    the efforts it accepts (e.g. ``capabilities.reasoning_efforts``), it must
-    be one of them: a model whose template rejects a level (e.g. one that only
-    accepts ``xhigh/high/low/off``) would fail every completion, so a
-    non-accepted preference falls back to the model's *strongest* advertised
-    effort (the last entry the proxy lists, skipping the ``none`` sentinel).
-    When the proxy advertises no list at all, the preference is passed through
-    unchanged -- there is nothing to check it against.
+    The whole point of this function is that an effort the model does not
+    accept must never be sent: such a request fails *every* completion, i.e. the
+    entire run. So the configured ``preferred`` effort
+    (:data:`coding_agent.config.REASONING_EFFORT`) is only sent when it can be
+    verified as supported:
+
+    * the model does not support reasoning at all (see
+      :func:`supports_reasoning`) -> ``None``;
+    * the proxy advertises the efforts it accepts (e.g. ``reasoning_efforts`` /
+      ``supported_reasoning_efforts``) -> the preference is used when it is one
+      of them, otherwise the model's *strongest* advertised effort (the last
+      entry the proxy lists, skipping the ``none`` sentinel);
+    * the model supports reasoning but advertises *no* list -> the preference is
+      verified with :func:`probe_reasoning_efforts` (a throw-away completion per
+      candidate level), falling back to the levels the proxy reports as
+      supported in its rejection message. This is the llama.cpp case: its chat
+      template raises on an unknown effort -- and reports that as a 500 -- so
+      sending the preference blind is what makes every step fail.
+
+    ``None`` is returned whenever nothing could be verified: the run then
+    continues with the model's own default reasoning instead of aborting.
     """
     target = model if model is not None else MODEL
     resolved_model = _select_model(_list_models(), target)
 
     if not _reasoning_supported(resolved_model):
-        logger.log("reasoning effort: none (model does not support reasoning)")
-        return None
+        # The model advertises nothing about reasoning. That is usually "this
+        # model has no reasoning switch" (send nothing) -- but a proxy that
+        # simply does not report metadata may still have a template that refuses
+        # an *absent* effort (llama.cpp does), so a single probe decides whether
+        # the model runs without an effort at all. (An *unreachable* probe raises
+        # here, exactly like the discovery calls above it: the loop turns that
+        # into its "proxy not reachable" message.)
+        effort, _supported = probe_reasoning_efforts(
+            resolved_model.id, [_KNOBBED_EFFORT], max_probes=1
+        )
+        if effort is None:
+            logger.log(
+                "reasoning effort: none (the model does not advertise reasoning "
+                "and refuses an explicit level; using its own default)"
+            )
+            return None
+        logger.log(
+            "reasoning effort: the model does not advertise reasoning, but its "
+            f"chat template needs a level; using {effort!r}"
+        )
+        return effort
 
+    preferred_level = (preferred or "").strip().lower()
     efforts = _advertised_efforts(resolved_model)
     if not efforts:
-        logger.log(f"reasoning effort: {preferred!r} (no advertised list to check)")
-        return preferred
+        return _resolve_unadvertised_effort(resolved_model.id, preferred)
 
     normalized = {e.strip().lower(): e.strip() for e in efforts}
-    candidate = (preferred or "").strip().lower()
-    if candidate in normalized:
-        logger.log(f"reasoning effort: {normalized[candidate]!r} (advertised)")
-        return normalized[candidate]
+    if preferred_level in normalized:
+        logger.log(f"reasoning effort: {normalized[preferred_level]!r} (advertised)")
+        return normalized[preferred_level]
 
     # The preference is not accepted. Fall back to the model's strongest
     # advertised effort (the last one the proxy lists), skipping the ``none``
@@ -238,9 +444,63 @@ def resolve_reasoning_effort(
             continue
         logger.log(
             f"reasoning effort: configured {preferred!r} not advertised "
-            f"({efforts}); falling back to {normalized[key]!r}"
+            f"({efforts}); falling back to {normalized[key]!r} (the strongest "
+            "advertised effort)"
         )
         return normalized[key]
 
     logger.log("reasoning effort: none (nothing usable advertised)")
+    return None
+
+
+def _resolve_unadvertised_effort(model_id: str, preferred: str | None) -> str | None:
+    """Resolve the effort when the proxy advertises no list to check against.
+
+    The configured preference is *verified* by probing the model instead of sent
+    blind (see :func:`probe_reasoning_efforts`): a proxy that never told us what
+    it accepts is exactly the proxy that would reject it and fail every
+    completion. ``none`` / ``off`` are sent as-is -- they disable reasoning
+    rather than ask for a level -- and when nothing could be verified no effort
+    is sent at all, so the model runs with its own default reasoning.
+    """
+    preferred_level = (preferred or "").strip().lower()
+    if not preferred_level:
+        logger.log("reasoning effort: none (nothing configured)")
+        return None
+    if preferred_level in ("none", "off"):
+        logger.log(f"reasoning effort: {preferred!r} (disables reasoning, no probe)")
+        return (preferred or "").strip()
+
+    # Weakest -> strongest, so the configured preference is verified first and
+    # the fallback prefers a level close to what the operator asked for.
+    candidates = [preferred_level] + [
+        known
+        for known in _KNOWN_EFFORTS
+        if known not in ("none", preferred_level) and known != preferred_level
+    ]
+    effort, supported = probe_reasoning_efforts(model_id, candidates)
+    if effort is not None:
+        if effort != (preferred or "").strip():
+            logger.log(
+                f"reasoning effort: configured {preferred!r} is not supported by "
+                f"this model; using {effort!r} (a level the proxy accepted)"
+            )
+        return effort
+
+    if supported:
+        # The proxy rejected the candidates but told us which levels it accepts;
+        # prefer the strongest usable one it named.
+        for level in reversed(supported):
+            if level in ("none", "off"):
+                continue
+            logger.log(
+                f"reasoning effort: none of the probed efforts were accepted; "
+                f"using {level!r} (the strongest level the proxy reports)"
+            )
+            return level
+
+    logger.log(
+        f"reasoning effort: none -- {preferred!r} could not be verified as "
+        "supported, so no effort is sent and the model's own default is used"
+    )
     return None

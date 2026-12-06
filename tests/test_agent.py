@@ -313,7 +313,7 @@ def test_ctrl_c_after_completed_step_resumes_at_next_step(tmp_path, monkeypatch)
     step0 = _message(tool_calls=[_tool_call("c1", "run_shell")])
     calls = {"n": 0}
 
-    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+    def _fake(_messages, reasoning_effort, console=None, model=None, step_no=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return step0, "", None
@@ -343,7 +343,7 @@ def test_ctrl_c_at_discovery_checkpoints_start_step(tmp_path, monkeypatch):
     checkpoints, so the next run resumes at step 1."""
     calls = {"n": 0}
 
-    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+    def _fake(_messages, reasoning_effort, console=None, model=None, step_no=None):
         calls["n"] += 1
         raise KeyboardInterrupt
 
@@ -660,7 +660,16 @@ def _tool_call(call_id, name, arguments="{}"):
     }
 
 
-def _install_completion(monkeypatch, completions):
+def _status_error(status: int, message: str) -> openai.APIStatusError:
+    """A real SDK status error carrying ``message`` (for rejection tests)."""
+    request = httpx.Request("POST", "http://localhost:9931/v1/chat/completions")
+    response = httpx.Response(
+        status, request=request, headers={"x-should-retry": "false"}
+    )
+    return openai.APIStatusError(message, response=response, body=None)
+
+
+def _install_completion(monkeypatch, completions, on_completion=None):
     """Patch ``agent._run_completion`` with the given completion list.
 
     Each entry is ``(message, reasoning)`` or ``(message, reasoning, usage)``;
@@ -668,10 +677,31 @@ def _install_completion(monkeypatch, completions):
     loop counts tokens locally). The fake pops one completion per call and, once
     exhausted, keeps returning the last one -- so a terminating (tool-call-free)
     completion ends the loop. ``run_agent`` is driven by the caller.
+
+    ``on_completion`` (optional) is called with the ``(messages,
+    reasoning_effort)`` of every call, so a test can observe what the loop
+    actually sends (and flip the drop flag a real ``_run_completion`` would set).
     """
     sequence = [c if len(c) == 3 else (*c, None) for c in completions]
 
-    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+    def _fake(*args, **kwargs):
+        # ``run_agent`` calls ``_run_completion(console, messages, effort, ...)``
+        # positionally while other callers use keywords, so pick the arguments
+        # out by kind: the history is the only list, and the effort is the only
+        # remaining positional (or keyword) string.
+        messages = next(
+            a for a in (*args, *kwargs.values()) if isinstance(a, list) and a
+        )
+        effort = kwargs.get("reasoning_effort")
+        if effort is None:
+            strings = [
+                a
+                for a in args
+                if isinstance(a, (str, type(None))) and not isinstance(a, Console)
+            ]
+            effort = strings[0] if strings else None
+        if on_completion is not None:
+            on_completion(messages, effort)
         return sequence.pop(0) if sequence else sequence[-1]
 
     monkeypatch.setattr(agent, "_run_completion", _fake)
@@ -830,7 +860,7 @@ def test_truncated_response_tells_model_to_retry(monkeypatch, capsys):
         content=None,
     )
 
-    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+    def _fake(_messages, reasoning_effort, console=None, model=None, step_no=None):
         agent.last_finish_reason = "length"
         return truncated, "", None
 
@@ -852,7 +882,7 @@ def test_truncated_turn_without_tool_calls_retries_as_empty_turn(monkeypatch, ca
     """A truncated turn with no tool calls is treated like an empty turn: after
     ``MAX_EMPTY_TURNS`` retries the loop shows what the model produced."""
 
-    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+    def _fake(_messages, reasoning_effort, console=None, model=None, step_no=None):
         agent.last_finish_reason = "length"
         return _message(content="Partial answer", tool_calls=[]), "thinking...", None
 
@@ -1179,7 +1209,7 @@ def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
     message = _message(tool_calls=[_tool_call("c1", "run_shell")])
     calls = {"n": 0}
 
-    def _fake(messages, reasoning_effort, console=None, model=None, step_no=None):
+    def _fake(_messages, reasoning_effort, console=None, model=None, step_no=None):
         # Only the first completion (which requests the tool call) is allowed;
         # any further one would be the doomed request the fix must avoid.
         if calls["n"] > 0:
@@ -1195,3 +1225,138 @@ def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
 
     out = capsys.readouterr().out
     assert "cannot be compacted" in out
+
+
+# --------------------------------------------------------------------------- #
+# Reasoning effort: the configured level is checked before it is ever sent
+# --------------------------------------------------------------------------- #
+class TestReasoningEffortNegotiation:
+    def test_warns_and_continues_when_unsupported(self, capsys, monkeypatch):
+        """An effort the model does not support warns; the run still proceeds."""
+        monkeypatch.setattr(agent, "REASONING_EFFORT", "medium")
+        monkeypatch.setattr(
+            proxy, "resolve_reasoning_effort", lambda model=None, preferred=None: "high"
+        )
+        _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
+        run_agent("task")
+        out = capsys.readouterr().out
+        assert "Warning" in out
+        assert "not supported" in out
+        assert "continuing with" in out
+
+    def test_no_warning_when_configured_effort_is_used(self, capsys, monkeypatch):
+        monkeypatch.setattr(agent, "REASONING_EFFORT", "high")
+        monkeypatch.setattr(
+            proxy, "resolve_reasoning_effort", lambda model=None, preferred=None: "high"
+        )
+        _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
+        run_agent("task")
+        assert "Warning" not in capsys.readouterr().out
+
+    def test_warns_and_sends_nothing_when_no_effort_is_trusted(
+        self, capsys, monkeypatch
+    ):
+        monkeypatch.setattr(agent, "REASONING_EFFORT", "medium")
+        monkeypatch.setattr(
+            proxy, "resolve_reasoning_effort", lambda model=None, preferred=None: None
+        )
+        _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
+        run_agent("task")
+        out = capsys.readouterr().out
+        assert "Warning" in out
+        assert "continuing with none" in out
+        assert "reasoning effort: " not in out.replace("reasoning effort 'medium'", "")
+
+    def test_run_continues_without_effort_when_proxy_rejects_it_itself(
+        self, monkeypatch
+    ):
+        """A rejection mid-run drops the effort for every later step.
+
+        The stubbed completion below plays the part of a real
+        ``_run_completion`` whose request was refused: it sets
+        ``last_reasoning_effort_dropped`` the way the retry path does.
+        """
+        monkeypatch.setattr(agent, "REASONING_EFFORT", "medium")
+        monkeypatch.setattr(
+            proxy,
+            "resolve_reasoning_effort",
+            lambda model=None, preferred=None: "medium",
+        )
+        sent: list[str | None] = []
+
+        def _on_completion(_messages, effort):
+            sent.append(effort)
+            if effort:
+                # What a real ``_run_completion`` does when the proxy refuses the
+                # level: retry without it and tell the loop.
+                agent.last_reasoning_effort_dropped = True
+
+        # Two steps: the first completion is where the proxy refuses the level,
+        # so the second one must not send an effort again.
+        tool_call = _message(
+            tool_calls=[_tool_call("c1", "run_shell")], content="let me look"
+        )
+        _install_completion(
+            monkeypatch,
+            [(tool_call, ""), (_message(content="All done.", tool_calls=[]), "")],
+            on_completion=_on_completion,
+        )
+        with patch.object(agent, "execute_tool", MagicMock(return_value="ok")):
+            run_agent("task")
+        assert sent == ["medium", None]
+
+    def test_completion_retries_without_rejected_effort(self, monkeypatch):
+        """``_run_completion`` retries once when the effort is rejected."""
+
+        def _chunk(delta, finish_reason=None):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+            )
+
+        chunks = [_chunk(SimpleNamespace(content="ok"), finish_reason="stop")]
+        calls: list[dict] = []
+
+        def create(**kw):
+            calls.append(kw)
+            if "reasoning_effort" in kw:
+                raise _status_error(
+                    500,
+                    "Unexpected reasoning effort medium. "
+                    "Supported efforts are xhigh, high, low and off.",
+                )
+            return iter(chunks)
+
+        monkeypatch.setattr(
+            agent,
+            "client",
+            SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+            ),
+        )
+        message, _reasoning, _usage = agent._run_completion(
+            messages=[], reasoning_effort="medium", console=Console(), model="m"
+        )
+        assert len(calls) == 2
+        assert "reasoning_effort" in calls[0]
+        assert "reasoning_effort" not in calls[1]
+        assert agent.last_reasoning_effort_dropped is True
+        assert message["content"] == "ok"
+
+    def test_unrelated_error_is_not_swallowed(self, monkeypatch):
+        """A failure unrelated to the effort still propagates."""
+
+        def create(**kw):
+            raise _status_error(500, "model overloaded")
+
+        monkeypatch.setattr(
+            agent,
+            "client",
+            SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+            ),
+        )
+        with pytest.raises(openai.APIStatusError):
+            agent._run_completion(
+                messages=[], reasoning_effort="medium", console=Console(), model="m"
+            )
+        assert agent.last_reasoning_effort_dropped is False

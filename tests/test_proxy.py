@@ -7,6 +7,8 @@ directly, so the whole suite runs without a running LLM proxy.
 
 from types import SimpleNamespace
 
+import httpx2 as httpx
+import openai
 import pytest
 
 from coding_agent import proxy
@@ -257,12 +259,67 @@ def test_reasoning_effort_fallback_skips_none(monkeypatch):
     assert proxy.resolve_reasoning_effort(preferred="medium") == "high"
 
 
-def test_reasoning_effort_passthrough_without_advertised_list(monkeypatch):
-    # Reasoning is supported but no effort list is advertised -> the
-    # preference passes through unchanged (nothing to check it against).
+def test_reasoning_effort_probed_without_advertised_list(monkeypatch):
+    # Reasoning is supported but no effort list is advertised: the preference is
+    # *verified* rather than sent blind (a proxy that advertised nothing is the
+    # one that would reject it and fail every step), and the probe accepts it.
     monkeypatch.setattr(proxy, "MODEL", "configured")
     _client([_model("configured", supports_reasoning=True)], monkeypatch)
+    monkeypatch.setattr(
+        proxy, "probe_reasoning_efforts", lambda *a, **k: ("medium", None)
+    )
     assert proxy.resolve_reasoning_effort(preferred="medium") == "medium"
+
+
+def test_reasoning_effort_unverifiable_sends_nothing(monkeypatch):
+    # Nothing could be verified (the probe was rejected / inconclusive): no
+    # effort is sent, so the model runs with its own default reasoning instead of
+    # failing every completion.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", supports_reasoning=True)], monkeypatch)
+    monkeypatch.setattr(proxy, "probe_reasoning_efforts", lambda *a, **k: (None, None))
+    assert proxy.resolve_reasoning_effort(preferred="medium") is None
+
+
+def test_reasoning_effort_unverifiable_falls_back_to_reported_levels(monkeypatch):
+    # The probe was rejected but the proxy told us which levels it accepts: the
+    # strongest usable one is used.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", supports_reasoning=True)], monkeypatch)
+    monkeypatch.setattr(
+        proxy, "probe_reasoning_efforts", lambda *a, **k: (None, ["low", "high"])
+    )
+    assert proxy.resolve_reasoning_effort(preferred="medium") == "high"
+
+
+def test_reasoning_effort_probe_prefers_configured_then_weaker(monkeypatch):
+    # The configured level is probed first, then progressively weaker ones.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", supports_reasoning=True)], monkeypatch)
+    seen: list[list[str]] = []
+
+    def _fake_probe(model, candidates, max_probes=4):
+        seen.append(list(candidates[:max_probes]))
+        return None, None
+
+    monkeypatch.setattr(proxy, "probe_reasoning_efforts", _fake_probe)
+    proxy.resolve_reasoning_effort(preferred="medium")
+    assert seen[0][0] == "medium"
+    assert "none" not in seen[0]  # ``none`` disables reasoning, it is not a level
+
+
+def test_reasoning_effort_off_is_sent_without_probing(monkeypatch):
+    # ``none`` / ``off`` disable reasoning rather than ask for a level, so they
+    # are sent as configured -- no probe needed.
+    monkeypatch.setattr(proxy, "MODEL", "configured")
+    _client([_model("configured", supports_reasoning=True)], monkeypatch)
+
+    def _boom(*a, **k):
+        raise AssertionError("must not probe")
+
+    monkeypatch.setattr(proxy, "probe_reasoning_efforts", _boom)
+    assert proxy.resolve_reasoning_effort(preferred="off") == "off"
+    assert proxy.resolve_reasoning_effort(preferred="none") == "none"
 
 
 def test_reasoning_effort_reads_named_model(monkeypatch):
@@ -304,3 +361,167 @@ def test_reasoning_effort_from_meta_dict(monkeypatch):
     )
     _client([_model_], monkeypatch)
     assert proxy.resolve_reasoning_effort(preferred="medium") == "high"
+
+
+# --------------------------------------------------------------------------- #
+# Probing the proxy for the efforts it accepts (no advertised list)
+# --------------------------------------------------------------------------- #
+def _http_error(status: int, message: str):
+    """Build a real SDK status error carrying ``message``."""
+    request = httpx.Request("POST", "http://proxy.example/v1/chat/completions")
+    response = httpx.Response(
+        status, request=request, json={"error": {"message": message}}
+    )
+    return openai.APIStatusError(message, response=response, body={})
+
+
+def _completion_client(monkeypatch, create) -> None:
+    """Patch ``proxy.client`` so probes go through ``create(**kwargs)``."""
+    monkeypatch.setattr(
+        proxy,
+        "client",
+        SimpleNamespace(
+            models=SimpleNamespace(list=lambda: SimpleNamespace(data=[])),
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        ),
+    )
+
+
+class TestProbeReasoningEfforts:
+    def test_first_accepted_candidate_wins(self, monkeypatch):
+        # The first candidate the proxy accepts is the effort to send; no further
+        # probes are made.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        calls: list[str] = []
+
+        def _create(**kwargs):
+            calls.append(kwargs["reasoning_effort"])
+            return SimpleNamespace()
+
+        _completion_client(monkeypatch, _create)
+        effort, supported = proxy.probe_reasoning_efforts(
+            "configured", ["medium", "high"]
+        )
+        assert effort == "medium"
+        assert supported is None
+        assert calls == ["medium"]
+
+    def test_rejection_falls_through_to_next_candidate(self, monkeypatch):
+        # A rejected level is tried against the next candidate.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        calls: list[str] = []
+
+        def _create(**kwargs):
+            calls.append(kwargs["reasoning_effort"])
+            if kwargs["reasoning_effort"] == "medium":
+                raise _http_error(400, 'reasoning_effort "medium" is not supported')
+            return SimpleNamespace()
+
+        _completion_client(monkeypatch, _create)
+        effort, _supported = proxy.probe_reasoning_efforts(
+            "configured", ["medium", "low"]
+        )
+        assert effort == "low"
+        assert calls == ["medium", "low"]
+
+    def test_llamacpp_500_reports_supported_levels(self, monkeypatch):
+        # llama.cpp reports a template refusal as a 500 whose message lists the
+        # levels it accepts; those levels are returned so the caller can fall
+        # back to one of them, and no effort is reported accepted.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+
+        def _create(**kwargs):
+            raise _http_error(
+                500,
+                "Error: Jinja Exception: Unexpected reasoning effort medium. "
+                "Supported efforts are xhigh, high, low and off.",
+            )
+
+        _completion_client(monkeypatch, _create)
+        effort, supported = proxy.probe_reasoning_efforts("configured", ["medium"])
+        assert effort is None
+        assert supported == ["xhigh", "high", "low", "off"]
+
+    def test_unrelated_failure_stops_probing(self, monkeypatch):
+        # A failure that says nothing about the effort (an unrelated 5xx) is not
+        # evidence about the level: probing stops and nothing is trusted.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        calls: list[str] = []
+
+        def _create(**kwargs):
+            calls.append(kwargs["reasoning_effort"])
+            raise _http_error(500, "internal server error")
+
+        _completion_client(monkeypatch, _create)
+        effort, supported = proxy.probe_reasoning_efforts(
+            "configured", ["medium", "low"]
+        )
+        assert effort is None
+        assert supported is None
+        assert calls == ["medium"]
+
+    def test_max_probes_bounds_the_requests(self, monkeypatch):
+        # A model that rejects everything costs at most ``max_probes`` requests.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        calls: list[str] = []
+
+        def _create(**kwargs):
+            calls.append(kwargs["reasoning_effort"])
+            raise _http_error(
+                400, "reasoning_effort not supported by the chat template"
+            )
+
+        _completion_client(monkeypatch, _create)
+        effort, _supported = proxy.probe_reasoning_efforts(
+            "configured", ["a", "b", "c", "d", "e"], max_probes=2
+        )
+        assert effort is None
+        assert calls == ["a", "b"]
+
+
+class TestUnsupportedEffortDetection:
+    def test_detects_sdk_4xx_rejection(self):
+        exc = _http_error(400, 'reasoning_effort "medium" is not supported')
+        assert proxy.is_unsupported_effort(exc) is True
+
+    def test_detects_llamacpp_template_failure(self):
+        exc = _http_error(
+            500, "Unexpected reasoning effort medium. Supported efforts are high, low"
+        )
+        assert proxy.is_unsupported_effort(exc) is True
+
+    def test_ignores_unrelated_status_error(self):
+        assert (
+            proxy.is_unsupported_effort(_http_error(500, "model overloaded")) is False
+        )
+
+    def test_ignores_non_status_exception(self):
+        assert proxy.is_unsupported_effort(RuntimeError("boom")) is False
+
+    def test_supported_levels_parsed(self):
+        assert proxy._supported_levels("supported levels: low, high, xhigh") == [
+            "low",
+            "high",
+            "xhigh",
+        ]
+        assert proxy._supported_levels(
+            "Supported efforts are xhigh, high, low and off."
+        ) == ["xhigh", "high", "low", "off"]
+        assert proxy._supported_levels("nothing here") is None
+
+
+class TestMaxContextFallback:
+    def test_falls_back_to_n_ctx_train(self, monkeypatch):
+        # A model that reports only the trained window is still discovered.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        _client([_model("configured", meta={"n_ctx_train": 1048576})], monkeypatch)
+        assert proxy.resolve_max_context() == 1048576
+
+    def test_n_ctx_wins_over_n_ctx_train(self, monkeypatch):
+        # The loaded window is the budget the server honours, so it wins.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        _client(
+            [_model("configured", meta={"n_ctx": 262144, "n_ctx_train": 1048576})],
+            monkeypatch,
+        )
+        assert proxy.resolve_max_context() == 262144
