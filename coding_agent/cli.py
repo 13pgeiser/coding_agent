@@ -13,16 +13,7 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-Integrate Nuitka. The goal is to have a single binary easy to deploy
-when running make release. Nuitka should be added to the
-requirements-dev.txt.
-
-
-You may have to put DEFAULT_PROMPT back to None to make
-all the tests pass. Update AGENTS.md if needed and commit when you're
-done.
-"""
+DEFAULT_PROMPT = None
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
@@ -63,6 +54,20 @@ def resolve_prompt() -> str:
     if DEFAULT_PROMPT is None:
         return read_interactive_prompt()
     return DEFAULT_PROMPT
+
+
+def is_binary() -> bool:
+    """Whether this is running from the compiled binary (``make release``).
+
+    Nuitka compiles the entry point (``main.py``) into a standalone executable and
+    runs that compiled module for every invocation -- including ``-c`` and script
+    arguments, which the binary then has to interpret itself rather than hand back
+    to the agent (see ``main.py``). ``cli.is_binary()`` is the flag for that: it is
+    false here, because ``coding_agent.cli`` is only ever *imported*, and the entry
+    module of a Nuitka build is not this one. Everything else -- the loop, the
+    tools, the logging, the session resume -- is the same code either way.
+    """
+    return __name__ == "__main__"
 
 
 def main() -> None:

@@ -8,6 +8,20 @@
 # Use with:      ./venv/bin/ruff check .   (or: make lint / make check)
 #                ./venv/bin/ty check        (or: make ty / make check)
 #                ./venv/bin/python -m pytest (or: make test / make coverage)
+#                ./venv/bin/nuitka ...      (or: make release, see below)
+#
+# `make release` compiles the agent into ONE self-contained executable,
+# dist/coding-agent -- interpreter, package, SDK and all -- so deploying is
+# copying a single file to a machine that has neither Python nor this repo.
+# Nuitka is a build-time dependency only: nothing it produces is needed at
+# runtime, and `requirements.txt` does not change when it is added.
+#
+# Nuitka's onefile mode needs `patchelf` on Linux (it rewrites the RPATH of the
+# packed executable); the pip package below is the same tool, so a machine
+# without a system `patchelf` can still build a release. Nuitka picks it up from
+# PATH, which `make release` arranges.
+nuitka==4.4.1
+patchelf==0.19.3.0
 ruff==0.17.6
 ty==1.1.0
 # Test runner and coverage reporting (used by `make test` / `make coverage`).

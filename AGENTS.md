@@ -12,14 +12,15 @@ make ty       # type-check with ty (dev-only; see requirements-dev.txt)
 make test     # run the pytest suite (no proxy needed; the client is stubbed)
 make coverage # run the pytest suite with a per-line coverage report
 make check    # lint + format-check + type-check + tests (make lint && make ty && make test)
+make release  # compile the single deployable binary: dist/coding-agent (see *Release build*)
 make mrproper # remove the venv and all generated/build artifacts
 ```
 
 The venv (`./venv`) is the build sentinel: it is created and **all** requirements
 (runtime via `requirements.txt` plus dev tooling via `requirements-dev.txt`, i.e.
-ruff, ty, and pytest) are installed exactly once, the first time any `make` target
-runs (or after `make mrproper`). Every subsequent invocation reuses the existing
-venv and never reinstalls anything.
+ruff, ty, pytest, and Nuitka for `make release`) are installed exactly once, the
+first time any `make` target runs (or after `make mrproper`). Every subsequent
+invocation reuses the existing venv and never reinstalls anything.
 
 Manual setup (same effect as `make run`):
 
@@ -37,8 +38,9 @@ SDK used to talk to the proxy) and `rich==13.9.4` (styling the console output).
 
 Ruff (lint/format) and ty (type checker) are dev-only tools, configured in
 `pyproject.toml` / installed from `requirements-dev.txt` (`ruff==0.17.6`,
-`ty==1.1.0`, plus `pytest==8.4.0` / `pytest-cov==7.0.0` for the tests), since
-neither is needed to run the agent. Run the checks with:
+`ty==1.1.0`, plus `pytest==8.4.0` / `pytest-cov==7.0.0` for the tests and
+`nuitka==4.4.1` / `patchelf==0.19.3.0` for `make release`), since none of them is
+needed to run the agent. Run the checks with:
 
 ```bash
 make check   # or make lint && make ty
@@ -72,6 +74,7 @@ Test layout:
 tests/
 ├── conftest.py         # shared fixtures (e.g. the tool-call builder)
 ├── test_agent.py       # the tool-calling loop (stubbed client), incl. the compaction it must survive, the reasoning-effort negotiation, and the total stream timeout
+├── test_binary.py      # the compiled binary from `make release`: runs without a venv, acts as an interpreter, runs the agent against a proxy, resumes a checkpoint (skipped until dist/coding-agent exists)
 ├── test_compaction.py  # compaction: scoring, the four rungs of the ladder (summarize / trim / shrink / condense), and every proxy failure the fallback must survive
 ├── test_config_cli.py  # proxy config + CLI prompt assembly (incl. interactive prompt)
 ├── test_impl.py        # each tool implementation + shared helpers
@@ -849,4 +852,76 @@ Schemas and implementations are split from the loop, and proxy settings are
 isolated in `config.py`, so each concern can be changed independently.
 
 - `Makefile` — venv bootstrap + run/lint/ty/test wrapper (`make run` / `make
-  test` / `make coverage` / `make check` / `make mrproper`).
+  test` / `make coverage` / `make check`), plus the `make release` recipe that
+  compiles the one-file binary (see *Release build*).
+- `main.py` — the repo entry point *and* the entry point that gets compiled into
+  the release binary; it keeps a compiled binary usable as an interpreter
+  (`coding-agent -c ...`), so the build can be inspected (see *Release build*).
+- `docs/release.md` — the release build in full: what the binary is, why each
+  Nuitka flag is there, and what is expected of it.
+
+## Release build
+
+`make release` compiles the agent into **one executable**, `dist/coding-agent`,
+using [Nuitka](https://Nuitka.org) -- interpreter, `coding_agent` package, the
+OpenAI SDK, tiktoken *with its BPE data file* and rich are all packed into that
+single file. Deploying is then copying that file to a machine that has neither
+Python nor this repository: no venv, no `pip install`, no `main.py`.
+
+```bash
+make release          # a few minutes; needs a C compiler + `patchelf`
+./dist/coding-agent   # run it from the directory the agent should work in
+```
+
+The binary behaves exactly like `make run`: the prompt is typed
+interactively (`DEFAULT_PROMPT` is `None`), and `log.txt` / `session.json` /
+`handover.md` are resolved against the *current working directory*, so run it
+from the tree you want it to work on.
+
+What the recipe does, and the traps it sidesteps (the full version is in
+[`docs/release.md`](docs/release.md)):
+
+- **`--mode=onefile`** is what makes it a single file. On Linux it needs
+  `patchelf` to rewrite the executable's RPATH: `requirements-dev.txt` pins the
+  pip `patchelf` package and the recipe puts the venv's `bin` first on `PATH`, so
+  a machine with no system `patchelf` can still build.
+- **`--python-flag=no_site`** keeps the site-packages of whatever Python the
+  target machine happens to have out of the binary's import path.
+- **`--main=main.py`** (rather than a positional argument) makes Nuitka compile
+  the entry point as an ordinary module instead of `__main__`, which is what lets
+  `main.py` notice it is inside a binary and act as an interpreter
+  (`coding-agent -c '...'`, `coding-agent script.py`) instead of restarting the
+  agent on every invocation; **`--no-deployment-flag=self-execution`** keeps
+  Nuitka from refusing those invocations first. That is also how
+  `tests/test_binary.py` inspects a build.
+- **`--include-package=...` lists every dependency the agent reaches
+  *dynamically*, and this is not optional.** The OpenAI SDK resolves
+  `client.chat.completions` through a lazy `__getattr__`
+  (`importlib.import_module("openai.resources.chat.chat")`), so no static import
+  of that submodule exists in the code; tiktoken loads its BPE file at runtime
+  and discovers its encoding plugins through the `tiktoken_ext` registry. Omit
+  these and the binary builds, starts, prints its startup banner -- and then dies
+  on the *first completion* with `ModuleNotFoundError: No module named
+  'openai.resources.chat.chat'`, the failure mode that is hardest to spot because
+  everything before the first proxy call looks fine. The rest of the SDK's
+  import graph (`pydantic`, `pydantic_core`, `typing_inspection`, `certifi`,
+  `anyio`, `sniffio`, `httpcore2`, `httpx2`, `h11`, `idna`, `urllib3`, `requests`,
+  `truststore`) is listed too, so the whole graph is compiled rather than left to
+  import-time discovery.
+- **Nuitka's build tree is deleted after the build** (`dist/main.build`,
+  `dist/main.onefile-build` — a few hundred MB of C sources and objects), so
+  `dist/` holds the artifact alone. Both `dist/` and `build/` are gitignored and
+  `make mrproper` removes them with the venv.
+
+`tests/test_binary.py` verifies the artifact instead of trusting the recipe: from
+an empty temporary directory (no venv, no `PYTHONPATH`, no `main.py` in sight) it
+checks that the binary refuses an empty prompt, that `coding-agent -c ...` runs and
+the compiled package can count tokens (so tiktoken's data file is really inside),
+that the whole agent runs against an OpenAI-compatible proxy, and that a
+checkpoint left behind by a run whose proxy was unreachable is *resumed* -- the
+saved turns replayed, the run finished. The proxy is the one on
+`config.BASE_URL` (a compile-time constant, so nothing inside the binary is
+patched): the tests stand a minimal stub up on that port when nothing listens
+there, and use the real proxy when something does. They **skip themselves** until
+`dist/coding-agent` exists, so `make check` stays a fast run that needs no
+toolchain; `make release` is what produces the thing they test.

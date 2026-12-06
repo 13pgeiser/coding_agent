@@ -127,3 +127,12 @@ def test_main_interactive_eof_with_prompt(monkeypatch):
 def test_read_interactive_prompt_strips_whitespace(monkeypatch):
     _typed_input(monkeypatch, ["  hello  ", ""])
     assert cli.read_interactive_prompt() == "hello"
+
+
+def test_cli_reports_whether_it_runs_from_the_binary():
+    """``main.py`` uses this to tell a compiled binary from ``python main.py``.
+
+    From source the entry module *is* ``__main__``, so the check is false and the
+    interpreter handling a released binary needs (see ``main.py``) never runs.
+    """
+    assert cli.is_binary() is False
