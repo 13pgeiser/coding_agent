@@ -33,7 +33,15 @@ from .proxy import (
     resolve_reasoning_effort,
     supports_reasoning,
 )
-from .session import clear_session, load_session, save_session
+from .session import (
+    NoSession,
+    ResumeState,
+    clear_session,
+    load_session,
+    replay_messages,
+    resume_state,
+    save_session,
+)
 from .tokenizer import count_tokens, tokens_in_messages
 from .tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
@@ -55,6 +63,8 @@ __all__ = [
     "TOOLS",
     "TOOL_FUNCTIONS",
     "TOOL_OUTPUT_MAX_LINES",
+    "NoSession",
+    "ResumeState",
     "StreamTimeoutError",
     "clear_session",
     "client",
@@ -64,9 +74,11 @@ __all__ = [
     "load_session",
     "main",
     "probe_reasoning_efforts",
+    "replay_messages",
     "resolve_max_context",
     "resolve_model",
     "resolve_reasoning_effort",
+    "resume_state",
     "run_agent",
     "save_session",
     "supports_reasoning",

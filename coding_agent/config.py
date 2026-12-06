@@ -172,10 +172,14 @@ LOG_FILE = "log.txt"
 # File (relative to the working directory) where the agent checkpoints its
 # conversation state (task, current step, full message history) as JSON so an
 # interrupted run can be resumed on the next start: if the file exists at
-# startup, the saved conversation is replayed to the model and the loop
-# restarts at the saved step. Written atomically after every assistant turn
-# and tool result; removed when a run finishes so the next run starts fresh.
-# Gitignored -- it is a transient per-session checkpoint, not a deliverable.
+# startup, the earlier run *went wrong*, and the saved conversation is replayed
+# to the model (every assistant turn, tool call and tool result, verbatim) and
+# the loop restarts at the saved step -- whatever the prompt typed at that start.
+# Written atomically after every assistant turn and tool result; removed when a
+# run finishes so the next run starts fresh. An unusable checkpoint is moved
+# aside (``session.json.corrupt-<timestamp>``) rather than deleted, so the
+# evidence of what went wrong survives. Both patterns are gitignored -- they are
+# transient per-session state, not a deliverable.
 # See ``coding_agent/session.py``.
 SESSION_FILE = "session.json"
 

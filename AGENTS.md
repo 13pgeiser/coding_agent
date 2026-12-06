@@ -77,7 +77,7 @@ tests/
 ├── test_impl.py        # each tool implementation + shared helpers
 ├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
 ├── test_proxy.py       # proxy discovery (context window, model, reasoning support / effort, incl. effort probing)
-├── test_session.py     # session resuming (checkpoints, replay/resume, corrupt / mismatched files)
+├── test_session.py     # session resuming (checkpoints, replay/resume whatever the prompt, quarantine of corrupt files, the log proof that the steps went back to the model)
 ├── test_tokenizer.py   # precise token counting
 └── test_tools.py       # execute_tool dispatch + tool schema shapes
 ```
@@ -219,6 +219,13 @@ Every entry is timestamped and prefixed with its level.
 What is logged:
 
 - session start (working directory + full prompt) and session end/abort;
+- a resumed run's whole replay, turn by turn -- every replayed message with its
+  content, every replayed tool call with its arguments, and the size of the
+  payload handed back (`session resumed: ...`, `session replay [N] <role>: ...`,
+  `session replay [N] assistant tool call: <name> args=...`, `session replay:
+  handing N message(s) back to the model (X tokens)`) -- the record that the
+  previous steps really went back to the model; also the reason a checkpoint
+  could not be resumed from, when one was set aside;
 - proxy discovery (exposed models, resolved model, context window, reasoning
   support, the reasoning-effort probe results, and the resolved effort --
   including a configured effort that was not supported);
@@ -280,14 +287,55 @@ be picked up where it stopped, instead of restarting from scratch:
   between a tool call and the checkpoint write that would otherwise cover it.
   The interrupt is then re-raised, so the process still exits non-zero (the
   cli's handler and the excepthook still record it).
-- **Replaying at startup.** If `session.json` exists when `run_agent` starts,
-  the saved session is *replayed* -- the stored conversation becomes the
-  message history handed to the model, and the loop restarts at the saved
-  step -- so the process continues exactly where it stopped (a dim
-  `Resuming session: replayed N message(s), continuing at step K` line is
-  printed, and the resume is logged). A checkpoint whose *task differs* from
-  the current prompt, or a *corrupt* file, is discarded and the run starts
-  fresh.
+- **Replaying at startup.** *A session file existing means something went
+  wrong*: only a run that did not finish leaves one behind. So when
+  `session.json` exists at startup `run_agent` treats it as the conversation to
+  continue: `session.resume_state` turns the stored turns back into a message
+  history -- the system prompt, the task, every assistant turn with its content
+  and tool calls, every tool result -- that becomes the history handed to the
+  proxy, and the loop re-enters the saved step. The **steps are really passed
+  again to the model**: nothing is summarised, no turn is dropped (except the
+  ones below that could not be sent), and the log records the replay turn by
+  turn (`session replay [N] <role>: ...`, `session replay [N] assistant tool
+  call: <name> args=...`, then `session replay: handing N message(s) back to the
+  model (X tokens)`) -- that is the record proving the context was restored.
+  The console says `Resuming from <file>: the previous run did not finish ...`
+  plus how many messages were replayed and which step the run continues at.
+  Nothing is replayed for its own sake: the payload the first request of the
+  resumed run sends *is* the replayed conversation (verified in
+  `tests/test_session.py::test_resume_replays_history_and_continues`, which
+  inspects the messages the stubbed client receives), and the run then
+  continues from the saved step, so step numbers and the context display keep
+  counting from where the interrupted run left off.
+- **Whatever the current prompt.** The resume does *not* depend on the prompt
+  typed at this start (the old "a checkpoint whose task differs is discarded"
+  rule is gone -- it threw away a whole interrupted run because the operator
+  typed something else). The saved conversation is what the model has to see; a
+  prompt that differs from it is reported (`The saved conversation is about a
+  different prompt ...`) and delivered to the model as its own user turn, so it
+  is never silently dropped. When the conversation already carries the prompt
+  (the checkpoint was taken on that very prompt) nothing is added, so it is
+  never sent twice.
+- **A fresh head.** The system prompt and the task are taken from *this* run's
+  configuration (`coding_agent/prompts.py:SYSTEM_PROMPT` -- moved out of
+  `agent.py` so the replay can read it without importing the loop -- and the
+  prompt typed at this start), and the saved turns are appended after them. A
+  checkpoint that predates a change to either would otherwise hand the model a
+  head it is no longer running on.
+- **The replay is validated.** A history the proxy would reject is not replayed:
+  a trailing assistant turn whose tool calls have no answers is dropped (the step
+  is requested again), and turns whose `tool` results answer nothing are dropped
+  too (an orphaned result is rejected by the proxy *and* the checkpoint would be
+  put straight back, repeating the failure on every start). A checkpoint whose
+  turns are only its own head holds no conversation, so it is set aside and the
+  run starts fresh instead of honouring a step number with nothing behind it.
+- **Corrupt input is quarantined, not fatal.** Unreadable JSON, a state that is
+  not a session state, a message that is not a chat message, a step that is not
+  a number: all of them resolve to `session.NoSession` (the reason is printed
+  and logged), the file is *moved aside* to `session.json.corrupt-<timestamp>`
+  (gitignored) rather than deleted -- it is the evidence of what the earlier run
+  did -- and the run starts fresh. A file that cannot be moved is removed, so a
+  broken checkpoint can never keep the agent from starting.
 - **Cleanup.** A run that ends (final answer, the empty-turn reasoning
   fallback, or max steps) *removes* the file,
   so the next run starts fresh. A crash leaves it in place, and a graceful
@@ -295,8 +343,9 @@ be picked up where it stopped, instead of restarting from scratch:
   leaving it in place too -- either way that is precisely what makes the next
   start a resume.
 - The session file path is parameterisable: `run_agent(task, max_steps=None,
-  session_file=None)` defaults `session_file` to `config.py:SESSION_FILE`
-  (tests point it at a per-test temp file).
+  session_file=None, resume=True)` defaults `session_file` to
+  `config.py:SESSION_FILE` (tests point it at a per-test temp file);
+  `resume=False` forces a fresh start and never reads the file.
 
 ## Robustness
 
@@ -706,10 +755,11 @@ coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
 ├── config.py        # OpenAI client (explicit timeout + max_retries), base URL, model (auto-discoverable), margins, log + session files (proxy settings)
 ├── logger.py        # append-only log.txt logging: everything, uncapped, exceptions + tracebacks
+├── prompts.py       # SYSTEM_PROMPT, on its own so the session replay can read it without importing the loop
 ├── proxy.py         # discover the proxy's context window / reasoning support & effort / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
 ├── compaction.py    # conversation compaction: the strategy ladder (summarize / trim / shrink / condense) + scoring (compact_conversation, CompactionError)
-├── session.py       # session resuming: atomic JSON checkpoints (save_session/load_session/clear_session)
+├── session.py       # session resuming: atomic JSON checkpoints (save_session/load_session) + the validated replay (resume_state/replay_messages/NoSession)
 ├── agent.py         # the hand-rolled tool-calling loop (run_agent) + Rich console output
 └── tools/
     ├── __init__.py  # re-exports TOOLS / execute_tool / TOOL_FUNCTIONS

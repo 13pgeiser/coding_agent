@@ -20,3 +20,8 @@ session.json
 .opencode/
 .idea/
 .vscode/
+
+# A checkpoint that could not be read is moved aside rather than deleted, so the
+# evidence of what the interrupted run did survives (gitignored like the
+# checkpoint itself; see AGENTS.md / coding_agent/session.py).
+session.json.corrupt-*

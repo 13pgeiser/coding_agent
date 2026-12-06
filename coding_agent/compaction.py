@@ -562,6 +562,48 @@ def _summary_input_limit(max_tokens: int) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# Replay validity.
+#
+# Both this module and :mod:`coding_agent.session` must never hand the proxy a
+# conversation it would reject: an OpenAI-compatible API refuses a ``tool``
+# message whose ``tool_call_id`` answers no earlier ``tool_calls`` entry. The
+# check lives here once, so compaction's output and a *replayed* conversation
+# are validated by exactly the same rule.
+# --------------------------------------------------------------------------- #
+def _replay_valid(messages: Sequence[Mapping[str, object]]) -> bool:
+    """Return whether every ``tool`` message answers a preceding assistant call.
+
+    The invariant compaction must never break (an OpenAI-compatible API rejects an
+    orphaned ``tool`` message), and the one a *resumed session* must not break
+    either: :func:`coding_agent.session.replay_messages` drops the turns of a
+    checkpoint that hold one, because such a history would be rejected on every
+    single start -- and the checkpoint would be put straight back.
+
+    Within this module it is checked on the committed result as a belt-and-braces
+    guard: the strategies build their output from :func:`_old_turns`, which protects
+    the whole replay-valid suffix, so this can only fire if a future strategy drops
+    the wrong part -- and when it does, the caller falls back to the next candidate
+    instead of handing the proxy a conversation it would reject.
+    """
+    open_ids: set[str] = set()
+    for message in messages:
+        role = message.get("role")
+        if role == "assistant":
+            calls = cast(
+                "Sequence[Mapping[str, object]] | None", message.get("tool_calls")
+            )
+            for call in calls or []:
+                # A call without an id can never be answered by a tool result, so
+                # it contributes nothing to the pairing.
+                call_id = call.get("id")
+                if call_id is not None:
+                    open_ids.add(str(call_id))
+        elif role == "tool" and str(message.get("tool_call_id") or "") not in open_ids:
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------- #
 # What compaction may drop, and what it must keep.
 # --------------------------------------------------------------------------- #
 def _protected_tail_start(messages: list[ChatCompletionMessageParam]) -> int:
@@ -574,7 +616,7 @@ def _protected_tail_start(messages: list[ChatCompletionMessageParam]) -> int:
     does not answer a preceding assistant ``tool_calls`` message. So walk back
     while the trailing messages are ``tool`` results and pull the tail start back
     to the assistant turn whose calls they answer -- the same replay-valid suffix
-    invariant the session-resume logic in ``agent.py`` enforces. If the last
+    invariant the session-resume logic in ``session.py`` enforces. If the last
     message is not a tool result, the tail is just that message.
     """
     i = len(messages) - 1
@@ -1748,31 +1790,3 @@ def _verify_compaction(
             "compaction orphaned a tool result: the kept turns would be "
             "rejected by the proxy"
         )
-
-
-def _replay_valid(messages: Sequence[Mapping[str, object]]) -> bool:
-    """Return whether every ``tool`` message answers a preceding assistant call.
-
-    The invariant compaction must never break (an OpenAI-compatible API rejects an
-    orphaned ``tool`` message). Checked on the committed result as a belt-and-braces
-    guard: the strategies build their output from :func:`_old_turns`, which protects
-    the whole replay-valid suffix, so this can only fire if a future strategy drops
-    the wrong part -- and when it does, the caller falls back to the next candidate
-    instead of handing the proxy a conversation it would reject.
-    """
-    open_ids: set[str] = set()
-    for message in messages:
-        role = message.get("role")
-        if role == "assistant":
-            calls = cast(
-                "Sequence[Mapping[str, object]] | None", message.get("tool_calls")
-            )
-            for call in calls or []:
-                # A call without an id can never be answered by a tool result, so
-                # it contributes nothing to the pairing.
-                call_id = call.get("id")
-                if call_id is not None:
-                    open_ids.add(str(call_id))
-        elif role == "tool" and str(message.get("tool_call_id") or "") not in open_ids:
-            return False
-    return True

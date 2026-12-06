@@ -46,6 +46,7 @@ printed to the console is line-capped (see ``config.py:TOOL_OUTPUT_MAX_LINES``).
 import json
 import os
 import time
+from collections.abc import Mapping
 from typing import cast
 
 from openai import APIConnectionError, APIError
@@ -72,6 +73,7 @@ from .config import (
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
+from .prompts import SYSTEM_PROMPT
 from .tokenizer import tokens_in_messages
 from .tools import TOOLS, execute_tool
 
@@ -95,22 +97,11 @@ last_reasoning_effort_dropped = False
 # ``JSONDecodeError`` escape the loop.
 last_finish_reason: str | None = None
 
-SYSTEM_PROMPT = (
-    "You are an autonomous coding agent. Use the provided tools to write, "
-    "test, and debug code until the user's task is fully verified.\n\n"
-    "The supported tools are:\n"
-    "- run_shell: Execute a shell command (e.g., run python scripts, pytest, ls, git) (bash, 120s timeout).\n"
-    "- write_file: Write or overwrite a file with given content. Creates parent directories if needed.\n"
-    "- read_file: Read the contents of a file, optionally a 1-indexed start_line..end_line range.\n"
-    "- edit_file: Replace the first occurrence of old_string with new_string, or replace a 1-indexed start_line..end_line range with new_string. Provide either the string pair or the line range, not both.\n"
-    "- glob: Find files matching a glob pattern, optionally under a path.\n"
-    "- list_dir: List the entries in a directory, marking each as a directory or a file.\n"
-    "- append_file: Append content to a file, creating it if it does not exist. Does not modify existing content.\n"
-    "- multi_edit: Apply multiple unique old_string -> new_string replacements to a single file in one call.\n"
-    "- grep: Search file contents for a regex pattern, returning 'path:line:content' for each match.\n"
-    "- delete_file: Delete a file.\n"
-    "- apply_patch: Apply a unified-diff patch to a file.\n"
-)
+# The system prompt lives in ``coding_agent/prompts.py`` (so the session
+# replay can read it without importing this module -- see
+# ``coding_agent.session.resume_state``); it is re-exported here because this
+# is where the loop that uses it is defined.
+__all__ = ["SYSTEM_PROMPT", "StreamTimeoutError", "run_agent"]
 
 # A normalised assistant message (dict) carrying any tool calls the model made,
 # ready to append to the conversation history.
@@ -121,6 +112,7 @@ def run_agent(
     task: str,
     max_steps: int | None = None,
     session_file: str | None = None,
+    resume: bool = True,
 ) -> None:
     """Drive the agent on ``task``, returning when it stops requesting tools.
 
@@ -129,13 +121,23 @@ def run_agent(
 
     **Session resuming.** After every assistant turn and every tool result the
     conversation state (task, current step, full message history) is
-    checkpointed to ``session_file`` (see :mod:`coding_agent.session`). If the
-    process is interrupted before the run finishes, the file is left in place;
-    at the next start the saved conversation is *replayed* (it becomes the
-    message history handed back to the model) and the loop restarts at the
-    saved step. A finished run removes the file so the next run starts fresh.
-    A checkpoint whose task differs from ``task`` is discarded (the task
-    changed, so the saved history is not the one this run wants to continue).
+    checkpointed to ``session_file`` (see :mod:`coding_agent.session`). If a
+    previous run left one behind, that run *went wrong*, and the next start treats
+    the checkpoint as the conversation to continue:
+    :func:`coding_agent.session.resume_state` replays the saved turns -- every
+    assistant turn, tool call and tool result -- into the history handed to the
+    model, so the previous steps really are sent again and the context is back in
+    its previous state, and the loop re-enters the saved step. A finished run
+    removes the file so the next run starts fresh.
+
+    The resume does **not** depend on the prompt typed at startup: the saved
+    conversation is what the model has to see, so a different prompt no longer
+    discards the history (doing so used to throw away a whole interrupted run).
+    The head is rebuilt from this run's system prompt and task, and a prompt that
+    is not already part of the conversation is appended to it as a user turn --
+    delivered to the model like any other prompt, but never able to orphan a tool
+    result. ``resume=False`` forces a fresh start without reading (or removing)
+    the file.
 
     **Ctrl-C is handled gracefully in the loop.** A ``KeyboardInterrupt``
     mid-run is caught, a clean abort message is logged and printed, and the
@@ -162,57 +164,78 @@ def run_agent(
     console = Console()
     console.rule("[b]Coding Agent[/b]", style="bold blue")
 
-    # Session resuming: if a previous run left a checkpoint behind, replay the
-    # saved conversation and continue at the saved step instead of restarting.
+    # Session resuming: a checkpoint left behind by an earlier run means that
+    # run went wrong, so replay its conversation and continue at the step it
+    # stopped on instead of restarting from scratch (see
+    # ``coding_agent.session.resume_state``, which also quarantines anything it
+    # cannot turn back into a conversation valid to send).
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": task},
     ]
     start_step = 0
-    if os.path.exists(session_file):
-        state = session.load_session(session_file)
-        if state is None:
-            session.clear_session(session_file)
-            logger.log(f"session file {session_file} was corrupt; discarding it")
-            console.print(
-                f"[dim]Session file {session_file} is corrupt; starting fresh[/dim]"
-            )
-        elif state.get("task") != task:
-            session.clear_session(session_file)
-            logger.log(
-                f"session file {session_file} belongs to a different task; "
-                "discarding it and starting fresh"
-            )
-            console.print(
-                f"[dim]Session file {session_file} belongs to a different task; "
-                "starting fresh[/dim]"
-            )
+    if resume:
+        try:
+            saved = session.resume_state(session_file, task)
+        except session.NoSession as e:
+            # The checkpoint has been set aside, so this start is a clean one.
+            # The reason is reported rather than swallowed: a checkpoint that
+            # cannot be read means the earlier run did not finish the way it
+            # should have.
+            logger.log(f"no session to resume from {session_file}: {e}")
+            console.print(f"[dim]No session to resume from: {e}[/dim]")
         else:
-            # Replay: the saved history becomes the conversation state.
-            saved = [cast(ChatCompletionMessageParam, m) for m in state["messages"]]
-            # A crash between an assistant tool-call turn and its first tool
-            # result leaves a trailing assistant message whose tool calls have
-            # no responses -- invalid to send. Drop it; the step is re-run.
-            if (
-                saved
-                and saved[-1].get("role") == "assistant"
-                and saved[-1].get("tool_calls")
-            ):
-                saved.pop()
-                logger.log(
-                    "session replay: dropped trailing incomplete assistant "
-                    "tool-call turn; its step will be re-run"
-                )
-            start_step = max(0, int(state.get("step", 0)))
-            messages = saved
-            console.print(
-                f"[dim]Resuming session[/dim] from [b]{session_file}[/b]: replayed "
-                f"{len(messages)} message(s), continuing at step {start_step + 1}"
-            )
+            messages = saved.messages
+            start_step = saved.step
             logger.log(
                 f"session resumed: replayed {len(messages)} message(s) from "
-                f"{session_file}, continuing at step {start_step + 1}"
+                f"{session_file}, continuing at step {start_step + 1} "
+                f"({saved.note})"
             )
+            # Say plainly that the checkpoint was there -- it only exists because
+            # the earlier run did not finish -- and what was replayed from it.
+            console.print(
+                f"[yellow]Resuming[/yellow] from [b]{session_file}[/b]: the "
+                "previous run did not finish (the file is only left behind when "
+                "a run goes wrong)."
+            )
+            console.print(
+                f"[dim]Replayed {len(messages)} message(s) of the saved "
+                f"conversation and continuing at step {start_step + 1}; "
+                f"{saved.note}.[/dim]"
+            )
+            if session.task_changed(task, saved.saved_task):
+                # The resume ignores the current prompt (the saved conversation is
+                # what the model has to see), so say that this run is continuing a
+                # conversation about something else rather than doing it silently.
+                console.print(
+                    "[dim]The saved conversation is about a different prompt than "
+                    "the one typed at this start; it is replayed as it is and the "
+                    "new prompt is appended to it as a user turn.[/dim]"
+                )
+                logger.log(
+                    "the resumed conversation was about a different prompt: the "
+                    f"saved task starts {saved.saved_task!r}, this start's task "
+                    f"starts {task[:120]!r}"
+                )
+            if task not in _message_texts(messages):
+                # The prompt typed at this start did not survive the replay as a
+                # user turn of its own (the conversation already carries it when
+                # the checkpoint was taken on this very prompt), so append it: the
+                # model has to be told what is being asked of it now, and a new
+                # user turn can never orphan a tool result (it is inserted before
+                # the trailing assistant/tool block, see ``_append_prompt``).
+                _append_prompt(messages, task, step_no=start_step + 1)
+                console.print(
+                    "[dim]The prompt typed at this start is not in the replayed "
+                    "conversation; it is appended as a user turn (step "
+                    f"{start_step + 1}).[/dim]"
+                )
+            # Hand the replayed steps to the model again, and record them doing
+            # so: every replayed turn is logged uncapped (exactly like a live
+            # one), so ``log.txt`` shows the conversation the resumed run is
+            # really working from -- the evidence that the steps went back in.
+            _log_replayed_messages(messages)
 
     # The step currently in flight; a Ctrl-C abort records it in the checkpoint
     # (the loop re-binds ``step`` on every iteration, so this starts at the
@@ -807,6 +830,85 @@ def _abort_resume_step(messages: list, step: int, assistant_step: int) -> int:
         del messages[i:]
         return step
     return step
+
+
+def _message_texts(messages: list) -> set[str]:
+    """The ``str`` contents of every message in ``messages``.
+
+    Used to tell whether the prompt typed at this start is already part of a
+    replayed conversation (it is, when the checkpoint was taken on that very
+    prompt) without comparing whole message dicts -- a checkpointed message is a
+    plain JSON dict, so identity comparisons tell nothing.
+    """
+    texts: set[str] = set()
+    for message in messages:
+        if isinstance(message, Mapping):
+            content = message.get("content")
+            if isinstance(content, str):
+                texts.add(content)
+    return texts
+
+
+def _append_prompt(
+    messages: list[ChatCompletionMessageParam], task: str, *, step_no: int
+) -> None:
+    """Append ``task`` to ``messages`` as the user turn the model must see.
+
+    A resumed run's replayed history carries the *saved* task, so a prompt typed
+    at this start that differs from it is not in the conversation at all -- and
+    whatever the operator asks now has to reach the model, or the resume would
+    silently ignore it. The turn is inserted at the *end of the answered block*,
+    never straight after a trailing tool result: keeping the replay-valid suffix
+    intact is the invariant :mod:`coding_agent.compaction` protects (and the one
+    the next checkpoint is taken from), so the resume can be replayed again.
+    """
+    insert_at = len(messages)
+    while insert_at > 0:
+        previous = messages[insert_at - 1]
+        role = previous.get("role") if isinstance(previous, Mapping) else None
+        if role not in ("assistant", "tool"):
+            break
+        insert_at -= 1
+    messages.insert(
+        insert_at, cast(ChatCompletionMessageParam, {"role": "user", "content": task})
+    )
+    logger.log(
+        f"step {step_no}: the prompt typed at this start was appended to the "
+        f"resumed conversation as a user turn ({len(messages)} messages)"
+    )
+
+
+def _log_replayed_messages(messages: list[ChatCompletionMessageParam]) -> None:
+    """Log the replayed conversation, turn by turn, so a resume is auditable.
+
+    A resume is only correct if the previous steps are *sent again* to the model,
+    so what they were is written out here too: every replayed message with its
+    full content and every tool call with its full arguments (uncapped, exactly
+    like the live turns ``run_agent`` logs), followed by the size of the payload
+    the model is about to receive. That is the record proving the context really
+    was restored -- ``log.txt`` is uncapped by design for precisely this.
+    """
+    for index, message in enumerate(messages):
+        if not isinstance(message, Mapping):  # pragma: no cover - defensive
+            continue
+        role = message.get("role")
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, Mapping):  # pragma: no cover - defensive
+                continue
+            function = call.get("function")
+            function = function if isinstance(function, Mapping) else {}
+            logger.log(
+                f"session replay [{index}] {role} tool call: "
+                f"{function.get('name', 'unknown')} "
+                f"args={json.dumps(function.get('arguments'), default=str)}"
+            )
+        content = message.get("content")
+        if isinstance(content, str) and content:
+            logger.log(f"session replay [{index}] {role}:\n{content}")
+    logger.log(
+        f"session replay: handing {len(messages)} message(s) back to the model "
+        f"({tokens_in_messages(messages):,} tokens)"
+    )
 
 
 def _context_used(

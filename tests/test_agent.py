@@ -19,7 +19,7 @@ import openai
 import pytest
 from rich.console import Console
 
-from coding_agent import agent, compaction, proxy
+from coding_agent import agent, compaction, config, proxy
 from coding_agent.agent import SYSTEM_PROMPT, run_agent
 from coding_agent.config import COMPACT_MARGIN as _COMPACT_MARGIN
 from coding_agent.tokenizer import tokens_in_messages
@@ -39,18 +39,20 @@ def stub_discovery(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def temp_session_file(monkeypatch):
-    """Keep the run's checkpoint out of the working tree.
+    """Keep the run's checkpoint and log out of the working tree.
 
     ``run_agent`` resumes from ``agent.SESSION_FILE`` when it exists, so a run
     that leaves one behind (a stubbed run that stops early) would otherwise be
     replayed by the *next* test -- and a stale checkpoint from an earlier run of
-    the suite would change what these tests observe.
+    the suite would change what these tests observe. The log goes to the same
+    place because a resume now logs the conversation it replayed.
     """
-    monkeypatch.setattr(
-        agent,
-        "SESSION_FILE",
-        os.path.join(tempfile.gettempdir(), "coding_agent_test_session.json"),
-    )
+    session_path = os.path.join(tempfile.gettempdir(), "coding_agent_test_session.json")
+    monkeypatch.setattr(agent, "SESSION_FILE", session_path)
+    monkeypatch.setattr(config, "SESSION_FILE", session_path)
+    log_path = os.path.join(tempfile.gettempdir(), "coding_agent_test_log.txt")
+    monkeypatch.setattr(config, "LOG_FILE", log_path)
+    agent.logger.setup_logging(log_path)
 
 
 @pytest.fixture(autouse=True)
