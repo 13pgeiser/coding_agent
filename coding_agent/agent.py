@@ -59,21 +59,23 @@ from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.text import Text
 
-from . import logger, proxy, session
+from . import config, logger, proxy, session
 from .compaction import CompactionResult, compact_conversation
 from .config import (
     BASE_URL,
     COMPACT_MARGIN,
+    HANDOVER_FILE,
     MAX_CONTEXT,
     MAX_EMPTY_TURNS,
     MAX_STEPS,
     REASONING_EFFORT,
     SESSION_FILE,
+    STEP_WARN_FRACTION,
     STREAM_TIMEOUT,
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
-from .prompts import SYSTEM_PROMPT
+from .prompts import SYSTEM_PROMPT, handover_prompt
 from .tokenizer import tokens_in_messages
 from .tools import TOOLS, execute_tool
 
@@ -101,11 +103,197 @@ last_finish_reason: str | None = None
 # replay can read it without importing this module -- see
 # ``coding_agent.session.resume_state``); it is re-exported here because this
 # is where the loop that uses it is defined.
-__all__ = ["SYSTEM_PROMPT", "StreamTimeoutError", "run_agent"]
+__all__ = ["SYSTEM_PROMPT", "StepBudget", "StreamTimeoutError", "run_agent"]
 
 # A normalised assistant message (dict) carrying any tool calls the model made,
 # ready to append to the conversation history.
 AssistantMessage = dict
+
+# How many entries one handover's work log carries (see :class:`StepBudget`).
+# Bounded so the notes cannot grow without limit on a run that spends thousands
+# of steps (the log is written to a file, but it is also what the operator reads
+# and what the next run is handed).
+HANDOVER_MAX_ENTRIES = 40
+
+# Bounds on one work-log entry (characters): a tool's arguments and its result
+# can each be thousands of characters, and the handover is a *summary* a
+# successor reads. The full text of every call is in ``log.txt`` (uncapped by
+# design); these are the bounds on what the handover carries.
+HANDOVER_ARG_CHARS = 300
+HANDOVER_RESULT_CHARS = 600
+
+
+class StepBudget:
+    """Track how much of ``max_steps`` the run has used, and hand the rest over.
+
+    The step cap is the run's *backstop*: a run normally finishes because the
+    model stopped asking for tools, so the cap is only ever reached by a stuck
+    or exceptionally long task -- and reaching it used to be a dead end (the
+    loop printed "Reached maximum steps" and **deleted** the checkpoint, so the
+    next start began from scratch with nothing to go on).
+
+    This object turns that ending into a handover instead. It keeps the work log
+    of the steps since the last handover, and at
+    ``max_steps * config.STEP_WARN_FRACTION`` it reports how much is left; at the
+    threshold it *and* when the cap is actually reached it writes that log to
+    ``config.HANDOVER_FILE`` -- next to the checkpoint, which the cap then keeps
+    instead of deleting -- so the run that resumes receives the notes as a user
+    turn and carries on with what its predecessor did.
+
+    The guard never stops a run: it only ever adds information.
+    """
+
+    def __init__(
+        self,
+        max_steps: int,
+        *,
+        task: str,
+        handover_file: str | None = None,
+        warn_fraction: float | None = STEP_WARN_FRACTION,
+    ) -> None:
+        self.max_steps = max_steps
+        self.task = task
+        self.handover_file = HANDOVER_FILE if handover_file is None else handover_file
+        self.warn_fraction = warn_fraction
+        # The threshold step (1-based) at which the run starts warning, and the
+        # step (1-based) at which the handover is due; ``None`` when disabled.
+        self.warn_at = self._threshold(warn_fraction)
+        self.handover_at = self._threshold(warn_fraction) if warn_fraction else None
+        self.entries: list[str] = []
+        self.step = 0
+        self.warned = False
+        self.handed_over = False
+        # Whether a handover is still due (the operator's copy unwritten). The
+        # checkpoint copy is refreshed on every later step instead, so the run
+        # always hands over its *latest* state rather than the state at the
+        # threshold -- and the operator is not told the same thing twice.
+        self.pending = self.handover_at is not None
+        # The text of the last handover written (``""`` until one is): what the
+        # operator's file holds, kept here so a caller can see it without
+        # re-reading the file.
+        self.last_notes: str = ""
+
+    # -- the budget ------------------------------------------------------- #
+    def _threshold(self, fraction: float | None) -> int | None:
+        """The step (1-based) the guard fires on, or ``None`` when disabled."""
+        if not fraction or fraction <= 0 or self.max_steps <= 0:
+            return None
+        return max(1, min(self.max_steps, int(self.max_steps * fraction)))
+
+    @property
+    def left(self) -> int:
+        """Steps left after ``step`` of them (never negative)."""
+        return max(0, self.max_steps - self.step)
+
+    def due(self, step: int) -> bool:
+        """Whether a handover is due at ``step`` (the operator's copy pending).
+
+        Once written it stays ``False`` -- the checkpoint copy is refreshed on
+        every later step instead (see :meth:`pending`), so the operator is not
+        told the same thing over and over.
+        """
+        due_at = self.handover_at
+        return (
+            self.pending
+            and not self.handed_over
+            and due_at is not None
+            and step >= due_at
+        )
+
+    # -- the work log ----------------------------------------------------- #
+    def record(self, line: str) -> None:
+        """Add one completed piece of work to the log the handover carries.
+
+        ``line`` is already bounded by the caller (an argument and a result can
+        each be thousands of characters), and the oldest entries are dropped once
+        the log holds more than ``HANDOVER_MAX_ENTRIES`` of them, so the notes
+        stay bounded however long the run gets.
+        """
+        if not line.strip():
+            return
+        self.entries.append(line)
+        overflow = len(self.entries) - HANDOVER_MAX_ENTRIES
+        if overflow > 0:
+            del self.entries[:overflow]
+
+    def render(self, *, step: int) -> str:
+        """Render the work log as the handover text (Markdown).
+
+        ``step`` is the (1-based) step the notes are written at: one rendering
+        of what the run did, for the model that resumes and for the operator
+        watching.
+        """
+        steps_left = max(0, self.max_steps - step)
+        lines = [
+            "# Handover from the previous run",
+            "",
+            f"- **Task**: {self.task.strip() or '(none)'}",
+            f"- **Stopped after step**: {step} of {self.max_steps}",
+            f"- **Steps left of that budget**: {steps_left}",
+            "",
+            "## What this run did",
+            "",
+        ]
+        if self.entries:
+            lines.extend(self.entries)
+        else:
+            lines.append("(no tool calls were recorded)")
+        lines.extend(
+            [
+                "",
+                "## Carrying on",
+                "",
+                "The conversation this run built up is replayed to you, so you",
+                "are continuing it rather than starting over: pick the work up",
+                "where these notes stop, verify the current state of the tree",
+                "before assuming anything above still holds, and use the",
+                "remaining steps for what is left rather than re-doing it.",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+    def write(self, *, step: int) -> str:
+        """Write the handover file, remember the notes, return them.
+
+        The file is the operator's copy *and* the way a later run finds the
+        notes; the in-memory copy is how a run that ends here (the cap, a
+        Ctrl-C) passes them to the run that resumes from its checkpoint within
+        this process. A handover that cannot be written is not worth stopping
+        for -- the notes are still delivered in memory -- so any OS error is
+        logged and the run carries on.
+        """
+        text = self.render(step=step)
+        self.handed_over = True
+        self.last_notes = text
+        try:
+            with open(self.handover_file, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as e:
+            logger.log(
+                f"step {step}: the handover file could not be written "
+                f"({e.__class__.__name__}: {e}); the notes are handed over in "
+                "memory instead"
+            )
+            return text
+        logger.log(
+            f"step {step}: handover written to {self.handover_file} "
+            f"({len(self.entries)} work-log entr"
+            f"{'y' if len(self.entries) == 1 else 'ies'}, "
+            f"{self.left} step(s) left of {self.max_steps})"
+        )
+        return text
+
+    def warn(self, *, step: int) -> None:
+        """Print the "running low on steps" warning, at most once per run."""
+        if self.warned or self.warn_at is None or step < self.warn_at:
+            return
+        self.warned = True
+        logger.log(
+            f"step {step}: {self.left} of {self.max_steps} steps left "
+            f"({self.warn_at} reached); a handover is due at step "
+            f"{self.handover_at}"
+        )
 
 
 def run_agent(
@@ -158,11 +346,39 @@ def run_agent(
     if session_file is None:
         session_file = SESSION_FILE
 
+    # The run's step budget: what it warns about, when the handover is due, and
+    # (at the cap) what it leaves behind so the next start can carry on. See
+    # ``config.py:STEP_WARN_FRACTION`` and :class:`StepBudget`. Named apart from
+    # the per-step *token* budget (``max_context - COMPACT_MARGIN``) below, which
+    # is a different thing entirely.
+    #
+    # The handover is written *next to the checkpoint* -- deliberately derived
+    # from ``session_file`` rather than read from ``config.HANDOVER_FILE``: the
+    # two are one unit of state (the notes only make sense for the run that
+    # checkpoint belongs to), and a run pointed at a throwaway checkpoint (a
+    # test, another working directory) must not write into this one's tree.
+    steps = StepBudget(
+        max_steps,
+        task=task,
+        handover_file=os.path.join(os.path.dirname(session_file) or ".", HANDOVER_FILE),
+        # Read from the config *here*, at run time, rather than relying on the
+        # class default (which is bound when this module is imported): the knob
+        # has to be live so an operator (or a test) can turn the guard off.
+        warn_fraction=config.STEP_WARN_FRACTION,
+    )
+
     logger.log(f"agent run started (cwd={os.getcwd()}, max_steps={max_steps})")
     logger.log(f"Task:\n{task}")
 
     console = Console()
     console.rule("[b]Coding Agent[/b]", style="bold blue")
+
+    # The previous run's handover, if it left one. Read *here*, before the
+    # resume below: the notes are what the run before this one did, and they are
+    # worth delivering even when its checkpoint could not be resumed from (a
+    # corrupt file is quarantined, a head-only one holds no conversation) -- in
+    # that case they are the only record of the work that was lost.
+    incoming_handover = "" if not resume else read_handover(steps.handover_file)
 
     # Session resuming: a checkpoint left behind by an earlier run means that
     # run went wrong, so replay its conversation and continue at the step it
@@ -184,6 +400,18 @@ def run_agent(
             # should have.
             logger.log(f"no session to resume from {session_file}: {e}")
             console.print(f"[dim]No session to resume from: {e}[/dim]")
+            if incoming_handover:
+                # No conversation to replay, but the notes of the run that lost
+                # it are still here -- and they are the *only* record of that
+                # work left. Deliver them to the model rather than dropping them
+                # with the checkpoint: the run starts fresh, but it starts
+                # knowing what the previous one had already done.
+                _append_handover(messages, incoming_handover, step_no=1)
+                console.print(
+                    "[dim]The previous run's handover has no conversation to "
+                    "resume from; its notes are still delivered to the model as "
+                    "a user turn, so the work it did is not lost.[/dim]"
+                )
         else:
             messages = saved.messages
             start_step = saved.step
@@ -230,6 +458,23 @@ def run_agent(
                     "[dim]The prompt typed at this start is not in the replayed "
                     "conversation; it is appended as a user turn (step "
                     f"{start_step + 1}).[/dim]"
+                )
+            if incoming_handover:
+                # The interrupted run ran low on steps (or hit the cap) and left
+                # its work log behind: hand it to the model as its own user turn,
+                # so this run continues the work with the notes its predecessor
+                # wrote instead of rediscovering the tree. The notes come from
+                # the handover file next to the checkpoint -- the one copy both a
+                # same-process and a later-process successor can read (the
+                # checkpoint itself never carries a work log: it is rewritten
+                # after every step). The turn goes at the end of the replayed
+                # conversation, so the notes are the last thing the model reads
+                # before it carries on.
+                _append_handover(messages, incoming_handover, step_no=start_step + 1)
+                console.print(
+                    "[dim]The previous run left a handover (it ran low on "
+                    "steps); its notes are delivered to the model as a user "
+                    "turn.[/dim]"
                 )
             # Hand the replayed steps to the model again, and record them doing
             # so: every replayed turn is logged uncapped (exactly like a live
@@ -326,14 +571,25 @@ def run_agent(
         empty_turns = 0
 
         for step in range(start_step, max_steps):
+            # The 1-based step number every log line, panel and checkpoint uses.
+            # Bound once here (rather than recomputing ``step + 1`` thirty times
+            # in the body) so the step budget below -- which is counted in these
+            # same numbers -- can never drift out of agreement with what is
+            # printed or written to the checkpoint.
+            step_no = step + 1
+            steps.step = step_no
             # Token size of the conversation at the start of this step; the
             # per-step context display adds on what the step appends (see
             # ``_context_used``).
             sent_tokens = tokens_in_messages(messages)
             logger.log(
-                f"step {step + 1}: requesting completion "
+                f"step {step_no}: requesting completion "
                 f"({sent_tokens:,} tokens of conversation sent)"
             )
+            # Tell the operator how much of the step budget is left, once, on
+            # the way to the cap -- so a long run is never a surprise (see
+            # ``config.py:STEP_WARN_FRACTION``).
+            steps.warn(step=step_no)
 
             # One number for "how much of the context window is left for the
             # conversation", shared by the compaction below and the check after
@@ -505,7 +761,10 @@ def run_agent(
                             )
                         )
                     session.save_session(
-                        session_file, task=task, step=step + 1, messages=messages
+                        session_file,
+                        task=task,
+                        step=step + 1,
+                        messages=messages,
                     )
                     continue
                 empty_turns += 1
@@ -654,6 +913,14 @@ def run_agent(
                     }
                 )
 
+                # Record what this call did, for the handover a run that runs
+                # low on steps leaves behind (see ``config.py:STEP_WARN_FRACTION``
+                # and :class:`StepBudget`): the tool, its arguments and its
+                # result, so the next run knows what has already been done
+                # instead of doing it again. Every call is recorded (a step may
+                # carry several), each entry naming the step it belongs to.
+                steps.record(_work_log_entry(step_no, func_name, tool_call, result))
+
                 # Checkpoint when the step completes (its last tool result has
                 # been appended): a crash now resumes at the *next* step, with
                 # a conversation state that is valid to send. The state is not
@@ -661,10 +928,33 @@ def run_agent(
                 # with some of its tool calls unanswered, which the proxy would
                 # reject -- so a crash between tool calls re-runs the step from
                 # its assistant turn (see the checkpoint right after it).
+                #
+                # A handover that is due is written *after* this checkpoint (the
+                # notes are the file's, not the checkpoint's), so a crash in
+                # between leaves a checkpoint without notes -- which the next
+                # start resumes from exactly as it would have.
                 if call_index == len(tool_calls) - 1:
                     session.save_session(
-                        session_file, task=task, step=step + 1, messages=messages
+                        session_file,
+                        task=task,
+                        step=step + 1,
+                        messages=messages,
                     )
+                    # At the threshold, leave the operator's copy of the handover
+                    # too, and say so: the run is going to spend its remaining
+                    # steps on work that may not land, and the next start is
+                    # ready to carry on from here if it does not.
+                    if steps.due(step_no):
+                        steps.write(step=step_no)
+                        console.print(
+                            f"[yellow]Running low on steps[/yellow] "
+                            f"({steps.left} of {steps.max_steps} left): a "
+                            f"handover has been written to "
+                            f"[b]{steps.handover_file}[/b], so the next start "
+                            "carries on from there with these notes if this one "
+                            "does not finish.",
+                            justify="center",
+                        )
 
                 step_used = _context_used(sent_tokens, usage, messages)
                 _log_context(step + 1, step_used, max_context)
@@ -687,11 +977,60 @@ def run_agent(
                     )
                 )
 
-        logger.log("stopped: reached maximum steps")
-        session.clear_session(session_file)
-        logger.log(f"session stopped (max steps); removed {session_file}")
+        # The step cap: the run did *not* finish, so this is not a clean end.
+        #
+        # A resumed run can land here without having run a single step: its saved
+        # step is already at or past this run's limit (the checkpoint was taken
+        # by a run with a larger budget than this one). That is not "reached the
+        # maximum" -- nothing was done -- so it is reported as what it is and the
+        # checkpoint is left alone for the handover to speak for itself.
+        if start_step >= max_steps:
+            logger.log(
+                f"the run resumes at step {start_step + 1}, which is already at "
+                f"or past this run's limit of {max_steps}: no step is run, and "
+                f"the checkpoint {session_file} is left as it is"
+            )
+            console.print(
+                "[yellow]Nothing to do[/yellow]: the resumed run starts at "
+                f"step [b]{start_step + 1}[/b], past this run's limit of "
+                f"[b]{max_steps}[/b]. The checkpoint "
+                f"[b]{session_file}[/b] is left in place -- raise "
+                "[b]config.MAX_STEPS[/b] (or the run's own limit) to continue "
+                "it.",
+                justify="center",
+            )
+            return
+
+        # The checkpoint is **kept** (it used to be deleted -- which threw away
+        # the whole run's state, the one thing a resumed start needs) and, when
+        # the guard is on, the work log is written as a handover, so the next
+        # start resumes from here carrying the notes of what this run did (see
+        # ``config.py:STEP_WARN_FRACTION``; with the guard off the run behaves
+        # exactly as it always did).
+        if steps.due(max_steps):
+            steps.write(step=max_steps)
+        logger.log(
+            f"stopped: reached maximum steps ({max_steps}); checkpoint "
+            f"{session_file} kept"
+            + (
+                f" and a handover written to {steps.handover_file} -- the next "
+                f"run resumes at step {max_steps + 1} with those notes"
+                if steps.last_notes
+                else ""
+            )
+        )
         console.print(
-            "[yellow]Stopped[/yellow]: Reached maximum steps.", justify="center"
+            "[yellow]Stopped[/yellow]: reached the maximum of "
+            f"[b]{max_steps}[/b] steps."
+            + (
+                " The session was [b]kept[/b] in "
+                f"[b]{session_file}[/b] and a handover was written to "
+                f"[b]{steps.handover_file}[/b]: the next start resumes this run "
+                "with those notes instead of beginning from scratch."
+                if steps.last_notes
+                else ""
+            ),
+            justify="center",
         )
     except KeyboardInterrupt:
         # Graceful in-loop abort: a Ctrl-C mid-run is caught here instead of
@@ -707,6 +1046,12 @@ def run_agent(
         session.save_session(
             session_file, task=task, step=resume_step, messages=messages
         )
+        # A Ctrl-C is exactly how a long run ends, so when the run was already
+        # near its step limit the work log is written here too: the checkpoint
+        # above is the resume point, and the handover next to it is what the next
+        # start needs to carry on rather than start over.
+        if steps.due(step + 1):
+            steps.write(step=step + 1)
         logger.log(
             f"session aborted by the user (Ctrl-C) during step {step + 1}; "
             f"checkpoint {session_file} (re)written -- the next run resumes "
@@ -876,6 +1221,86 @@ def _append_prompt(
         f"step {step_no}: the prompt typed at this start was appended to the "
         f"resumed conversation as a user turn ({len(messages)} messages)"
     )
+
+
+def _append_handover(
+    messages: list[ChatCompletionMessageParam],
+    notes: str,
+    *,
+    step_no: int,
+) -> None:
+    """Deliver a previous run's handover notes to the model as a user turn.
+
+    The notes are what the interrupted run left behind when it ran low on steps
+    (or hit the cap): what it did, step by step, and how much of its budget was
+    left. Without them the next run replays a long conversation and still has to
+    work out for itself where the work stopped -- which is most of what a step
+    budget gets spent on. ``prompts.handover_prompt`` builds the turn.
+
+    It goes at the **end** of the conversation. A handover is an instruction
+    about what to do *now*, so it belongs where the model's attention is; and a
+    user turn appended there can never orphan a tool result -- every prefix of a
+    history the proxy accepts is itself acceptable to it, which is the invariant
+    :mod:`coding_agent.compaction` protects. A history that does not end on a
+    tool result (a resumed run re-entering a step whose assistant turn was
+    dropped, or one that ends mid-block) gets the turn inserted before that
+    block instead, exactly as :func:`_append_prompt` does for a new prompt.
+    """
+    turn = handover_prompt(notes, step=step_no - 1)
+    if (
+        messages
+        and isinstance(messages[-1], Mapping)
+        and messages[-1].get("role") == "tool"
+    ):
+        messages.append(
+            cast(ChatCompletionMessageParam, {"role": "user", "content": turn})
+        )
+        logger.log(
+            f"step {step_no}: the previous run's handover "
+            f"({len(notes):,} characters of notes) was appended to the end of "
+            "the replayed conversation as a user turn"
+        )
+    else:
+        _append_prompt(messages, turn, step_no=step_no)
+
+
+def read_handover(path: str) -> str:
+    """Return the notes of a handover file, or ``""`` when there are none.
+
+    The operator's copy a run writes next to its checkpoint when it runs low on
+    steps (or hits the cap). A missing or unreadable file is simply "no notes":
+    the handover is an addition to a resume, never a precondition for one.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _work_log_entry(step_no: int, name: str, tool_call: Mapping, result: str) -> str:
+    """One bounded line of the handover's work log: what a tool call did.
+
+    The entry carries the tool, its arguments and its result, each bounded (an
+    unbounded ``grep`` result would otherwise land in the checkpoint, which is
+    rewritten after every step). The *full* text of every call is in ``log.txt``
+    already, which is uncapped by design -- this is the summary a successor
+    reads, not the record.
+    """
+    arguments = str(tool_call.get("function", {}).get("arguments", ""))
+    return (
+        f"- step {step_no}: **{name}** "
+        f"({_clip(arguments, HANDOVER_ARG_CHARS)}) -> "
+        f"{_clip(result, HANDOVER_RESULT_CHARS)}"
+    )
+
+
+def _clip(text: str, limit: int) -> str:
+    """Return ``text`` on one line, clipped to ``limit`` characters."""
+    flat = " ".join(str(text).split())
+    if len(flat) <= limit:
+        return flat
+    return f"{flat[:limit]}... ({len(flat) - limit:,} characters clipped)"
 
 
 def _log_replayed_messages(messages: list[ChatCompletionMessageParam]) -> None:

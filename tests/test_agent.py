@@ -10,7 +10,6 @@ the loop never lists the proxy's models during these tests, and
 import itertools
 import json
 import os
-import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -38,21 +37,27 @@ def stub_discovery(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def temp_session_file(monkeypatch):
-    """Keep the run's checkpoint and log out of the working tree.
+def temp_session_file(monkeypatch, tmp_path):
+    """Keep the run's checkpoint, log and handover out of the working tree.
 
     ``run_agent`` resumes from ``agent.SESSION_FILE`` when it exists, so a run
     that leaves one behind (a stubbed run that stops early) would otherwise be
     replayed by the *next* test -- and a stale checkpoint from an earlier run of
     the suite would change what these tests observe. The log goes to the same
-    place because a resume now logs the conversation it replayed.
+    place because a resume now logs the conversation it replayed, and the
+    handover (written next to the checkpoint when a run gets near its step cap)
+    with it: every test here runs with the guard off (``STEP_WARN_FRACTION =
+    None``) except the ones that turn it on, so nothing in this file depends on
+    a handover existing.
     """
-    session_path = os.path.join(tempfile.gettempdir(), "coding_agent_test_session.json")
+    session_path = str(tmp_path / "session.json")
     monkeypatch.setattr(agent, "SESSION_FILE", session_path)
     monkeypatch.setattr(config, "SESSION_FILE", session_path)
-    log_path = os.path.join(tempfile.gettempdir(), "coding_agent_test_log.txt")
+    log_path = str(tmp_path / "log.txt")
     monkeypatch.setattr(config, "LOG_FILE", log_path)
     agent.logger.setup_logging(log_path)
+    # The guard is a *run-length* feature; these tests drive the loop itself.
+    monkeypatch.setattr(agent, "STEP_WARN_FRACTION", None)
 
 
 @pytest.fixture(autouse=True)

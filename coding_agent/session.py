@@ -67,6 +67,7 @@ __all__ = [
     "NoSession",
     "ResumeState",
     "clear_session",
+    "handover",
     "load_session",
     "replay_messages",
     "resume_state",
@@ -324,6 +325,34 @@ def load_session(path: str) -> dict[str, Any] | None:
     (with the reason), and every caller is expected to start (or restart) a
     fresh session in that case.
     """
+    state = _read_state(path)
+    if state is None:
+        return None
+    if not isinstance(state.get("messages"), list):
+        return None
+    return state
+
+
+def handover(path: str) -> str:
+    """Return the notes stored *in* a checkpoint, or ``""`` when it has none.
+
+    A checkpoint normally carries none: the work log a run writes when it runs
+    low on steps lives in ``config.py:HANDOVER_FILE`` next to it (one file, read
+    by whoever resumes), because the checkpoint is rewritten after every step
+    and is not the right place for a growing log. This reader is here so a
+    checkpoint that *does* carry notes (an older or hand-written one) is still
+    understood, and so the field can be read without quarantining the file --
+    safe to call from a resume that is about to be rejected anyway.
+    """
+    state = _read_state(path)
+    if state is None:
+        return ""
+    notes = state.get("handover")
+    return notes.strip() if isinstance(notes, str) else ""
+
+
+def _read_state(path: str) -> dict[str, Any] | None:
+    """Return the JSON object stored at ``path``, or ``None`` for any failure."""
     if not os.path.exists(path):
         return None
     try:
@@ -331,11 +360,7 @@ def load_session(path: str) -> dict[str, Any] | None:
             state = json.load(f)
     except (OSError, json.JSONDecodeError):
         return None
-    if not isinstance(state, dict):
-        return None
-    if not isinstance(state.get("messages"), list):
-        return None
-    return state
+    return state if isinstance(state, dict) else None
 
 
 def clear_session(path: str) -> None:

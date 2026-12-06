@@ -62,8 +62,56 @@ REASONING_EFFORT = "medium"
 MAX_CONTEXT = 262144
 
 # Upper bound on agent steps (one LLM round-trip + its tool executions each).
+#
+# It is the run's *backstop*, not its budget: it bounds what a runaway loop can
+# cost (a model that keeps calling tools forever, an endless retry), and a run
+# that reaches it is cut short -- everything else (the step counter, the
+# checkpoint, the resume) keeps going from wherever the work stopped.
 # Bumped to 500 so long-horizon tasks can finish without being cut short.
 MAX_STEPS = 500
+
+# How much of ``MAX_STEPS`` a run may consume before it must hand the remaining
+# work back, or ``None`` / ``0`` to disable the guard entirely (run until the
+# step cap, whatever the state of the conversation).
+#
+# Why a guard at all. A run does not usually *finish* because it ran out of
+# steps -- it finishes because the model stopped asking for tools -- so the
+# step cap is what a stuck or merely long task runs into, and running into it is
+# the worst possible ending: the loop then prints "Stopped: Reached maximum
+# steps", *deletes* the checkpoint, and the next start begins from scratch with
+# nothing to go on. On the run that motivated this (426 steps, 1h50m, ~49M
+# tokens of history re-sent against 144k tokens the model wrote -- 342x, because
+# every step re-sends the whole conversation) the last thirty steps were the
+# model re-running checks it had already run.
+#
+# What happens at the threshold (``config.py:STEP_WARN_FRACTION``, default
+# 0.75): the loop stops spending the remainder on work that may not land and
+# instead (1) warns the operator with the number of steps left, and (2) at the
+# threshold itself writes a **handover**: the checkpoint is kept *and* an
+# operator-facing ``handover.md`` is written next to it, holding the task, where
+# the run stopped, how much of the budget is left, and the work log the loop has
+# been keeping since the last handover (every tool call, its arguments and its
+# result, and what the model decided to do about it). The *next* start then
+# resumes the checkpoint as usual -- replaying the whole conversation to the
+# model -- and additionally receives the handover as a user turn, so the model
+# picks up the work with the notes its predecessor left, rather than rediscovering
+# the repository from scratch (which is what a step budget actually buys).
+#
+# When the run does reach the cap, the checkpoint is **kept** (no longer
+# deleted) and the same handover is written, so hitting the limit becomes a
+# resumable handover instead of a dead end.
+#
+# The guard is reported on the console and in the log, and it never stops a run
+# by itself: it only ever *adds* information to the next run. Set it to ``None``
+# to get the old behaviour (run until ``MAX_STEPS``).
+STEP_WARN_FRACTION = 0.75
+
+# File (relative to the working directory) the run writes its handover notes to
+# when it approaches ``MAX_STEPS`` or reaches it (see ``STEP_WARN_FRACTION``).
+# Gitignored: it is transient per-run state, like ``log.txt`` and
+# ``session.json``, and is regenerated (overwritten) by the next run that
+# needs one.
+HANDOVER_FILE = "handover.md"
 
 # Cap on how many lines of a tool's output are printed to the console each step.
 # The full output is always fed back to the model; this only bounds what a

@@ -1,14 +1,29 @@
-"""The system prompt every run starts its conversation with.
+"""The prompt text the loop starts (and hands over) its conversation with.
 
-It lives in its own module -- rather than in :mod:`coding_agent.agent` -- for one
-reason: a session checkpoint is replayed under the system prompt the run is
-*currently* configured with (see
+:data:`SYSTEM_PROMPT` lives in its own module -- rather than in
+:mod:`coding_agent.agent` -- for one reason: a session checkpoint is replayed
+under the system prompt the run is *currently* configured with (see
 :func:`coding_agent.session.resume_state`), and the resume logic must be able to
 read that prompt without importing the agent loop it belongs to. ``agent.py``
 re-exports it, so ``from coding_agent.agent import SYSTEM_PROMPT`` keeps working.
+
+:func:`handover_prompt` is the same idea for the *handover* a run leaves behind
+when it runs low on steps (see ``config.py:STEP_WARN_FRACTION``): it builds the
+user turn that carries the previous run's notes to the next one, and it lives
+here so the wording is testable and next to the other prompt text instead of
+buried in the loop.
 """
 
-__all__ = ["SYSTEM_PROMPT"]
+__all__ = ["HANDOVER_HEADER", "SYSTEM_PROMPT", "handover_prompt"]
+
+# The one-line framing the loop puts in front of a handover when it delivers it
+# to the model: a bare pile of notes would read like a fresh instruction, and
+# the model needs to know it is continuing someone else's run.
+HANDOVER_HEADER = (
+    "The previous run of this task ran low on steps and handed its work over. "
+    "Its notes are below; the conversation it was working from has been "
+    "replayed to you, so you are continuing that run, not starting over."
+)
 
 SYSTEM_PROMPT = (
     "You are an autonomous coding agent. Use the provided tools to write, "
@@ -26,3 +41,19 @@ SYSTEM_PROMPT = (
     "- delete_file: Delete a file.\n"
     "- apply_patch: Apply a unified-diff patch to a file.\n"
 )
+
+
+def handover_prompt(notes: str, *, step: int | None = None) -> str:
+    """Return the user turn that carries a previous run's handover notes.
+
+    ``notes`` is the handover text (:class:`coding_agent.agent.StepBudget`
+    renders it; ``agent.read_handover`` reads it back). ``step`` is the step the
+    previous run stopped on, added to the framing when the caller knows it --
+    the notes themselves already carry the accounting, so the turn stays a
+    short "here is where the work stopped" message either way.
+    """
+    text = notes.strip() or "(the previous run left no notes)"
+    head = HANDOVER_HEADER
+    if step is not None:
+        head = f"{HANDOVER_HEADER} It stopped after step {step}."
+    return f"{head}\n\n{text}"

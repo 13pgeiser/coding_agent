@@ -78,6 +78,7 @@ tests/
 ├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
 ├── test_proxy.py       # proxy discovery (context window, model, reasoning support / effort, incl. effort probing)
 ├── test_session.py     # session resuming (checkpoints, replay/resume whatever the prompt, quarantine of corrupt files, the log proof that the steps went back to the model)
+├── test_steps.py       # the step budget: the threshold warning, the handover file, the cap keeping the checkpoint, and the notes reaching the next run's payload
 ├── test_tokenizer.py   # precise token counting
 └── test_tools.py       # execute_tool dispatch + tool schema shapes
 ```
@@ -141,7 +142,7 @@ proxy cost ~10 minutes per step.
   - `grep` (search file contents for a regex, returning `path:line:content` per match)
   - `delete_file` (delete a file)
   - `apply_patch` (apply a unified-diff patch to a file)
-- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is fed back to the model unless it exceeds `config.py:OUTPUT_MARGIN` tokens, in which case a bounded head/tail **condensation** of it is fed back instead (see *Robustness*); only the portion printed to the console is line-capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
+- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. The cap is the run's **backstop, not its budget** -- see *Step budget / handover* below for what happens as a run approaches it (`config.py:STEP_WARN_FRACTION`). Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is fed back to the model unless it exceeds `config.py:OUTPUT_MARGIN` tokens, in which case a bounded head/tail **condensation** of it is fed back instead (see *Robustness*); only the portion printed to the console is line-capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
 
 ## Console output
 
@@ -239,6 +240,10 @@ What is logged:
 - every compaction decision (strategy scores, outcome, whether the payload is
   within the budget afterwards) and every stop/abort reason (max steps, compaction
   failure, the graceful Ctrl-C abort);
+- the step budget: how many steps are left at the warning threshold, when a
+  handover is written (`step N: handover written to handover.md (... work-log
+  entries, N step(s) left of 500)`), when one cannot be written, and when the
+  previous run's notes are delivered to the model as a user turn;
 
 Exceptions and crashes are appended too, with their full tracebacks, to help
 future improvements and debugging sessions:
@@ -346,6 +351,79 @@ be picked up where it stopped, instead of restarting from scratch:
   session_file=None, resume=True)` defaults `session_file` to
   `config.py:SESSION_FILE` (tests point it at a per-test temp file);
   `resume=False` forces a fresh start and never reads the file.
+- **A run that ran out of steps keeps its checkpoint** (see *Step budget /
+  handover*): a run that reaches `MAX_STEPS` no longer deletes `session.json`, it
+  writes `handover.md` next to it and leaves both in place, so the next start
+  resumes the run *and* receives the notes of what it did. A run that finishes
+  normally still removes the checkpoint, as before.
+
+## Step budget / handover
+
+A run normally **finishes** -- the model stops asking for tools -- so the step cap
+(`config.py:MAX_STEPS`, 500) is only ever reached by a stuck or exceptionally
+long task, and reaching it used to be the worst possible ending: the loop printed
+`Stopped: Reached maximum steps.` and **deleted** the checkpoint, so the next
+start began from scratch with nothing to go on.
+
+That mattered more than it looks. The run that motivated this spent **426 steps
+(1h50m)** on a task that did finish -- and its last ~30 steps were the model
+re-running checks it had already run, at the very end of a conversation it had
+already lost the thread of. The cost of those steps is not the model's time, it
+is the *payload*: every step re-sends the whole conversation, so that run fed the
+proxy **49.1M tokens of history to get 144k tokens of work out** (342x), with a
+median payload of 116k tokens (59% of the 196k window) and a largest of 178k
+(90%). A step is not cheap, and a step spent rediscovering what was already done
+is the most expensive kind. (Those figures are from the run's own log; it has
+since been rotated away, and this paragraph is what is left of them.)
+
+`config.py:STEP_WARN_FRACTION` (default `0.75`, `None` disables the guard) turns
+that ending into a **handover**:
+
+- **At the threshold** (`max_steps * STEP_WARN_FRACTION`, i.e. step 375 of 500)
+  the loop warns the operator once -- `Running low on steps (125 of 500 left)` --
+  and writes the run's **work log** to `config.py:HANDOVER_FILE`
+  (`handover.md`, next to the checkpoint): the task, the step it stopped on, how
+  much of the budget is left, and every tool call since the last handover with
+  its arguments and its result. The full text of every call is in `log.txt`
+  anyway (uncapped by design); the handover is the *summary* a successor reads,
+  so each entry is clipped (`HANDOVER_ARG_CHARS` / `HANDOVER_RESULT_CHARS`) and
+  the log itself is bounded (`HANDOVER_MAX_ENTRIES`, oldest first dropped) -- it
+  is stored next to a checkpoint that is rewritten after every step.
+- **At the cap** the checkpoint is **kept** (no longer deleted) and the same
+  handover is written, so the run ends as a resumable handover rather than a dead
+  end: `Stopped: reached the maximum of 500 steps. The session was kept in
+  session.json and a handover was written to handover.md ...`.
+- **The next run receives the notes.** A resumed run reads `handover.md` and
+  delivers it to the model as a **user turn at the end of the replayed
+  conversation** (`prompts.handover_prompt`), so the model carries on with what
+  its predecessor did instead of rediscovering the tree -- which is what a step
+  budget is actually spent on. A user turn appended after the last tool result
+  can never orphan a tool result (every prefix of a history the proxy accepts is
+  acceptable to it, the invariant compaction protects); a history that does not
+  end on a tool result gets the turn inserted before that block, as
+  `_append_prompt` does for a new prompt. The turn is logged like every replayed
+  message (`session replay [N] user: ...`), so the log shows the notes really
+  reached the model.
+- **The guard never stops a run.** It only ever *adds* information: the warning
+  and the file are console/log output, and the notes are one more user turn. With
+  `STEP_WARN_FRACTION = None` the loop behaves exactly as it always did (no
+  warning, no file, and the cap stops the run as before).
+- **A resume that starts past its own limit does nothing.** A checkpoint taken by
+  a run with a *larger* budget than this one re-enters at a step that is already
+  at or past this run's cap; the loop says so (`Nothing to do: the resumed run
+  starts at step 6, past this run's limit of 5 ... raise config.MAX_STEPS`) and
+  leaves both the checkpoint and the handover untouched -- no step is run, and
+  the earlier run's notes are not overwritten by a run that did no work.
+- The handover is written next to the **checkpoint** (derived from
+  `session_file`, not read from the working directory), so a run pointed at a
+  throwaway checkpoint -- a test, another working directory -- never writes into
+  the tree it was started from. A handover that cannot be written is logged, not
+  fatal: the notes are an addition to a resume, never a precondition for one.
+
+`agent.py:StepBudget` is the object that holds all of it (the threshold
+arithmetic, the work log, the warning, the file); `tests/test_steps.py` covers
+the arithmetic, the threshold and cap behaviour, the guard being off, the
+handover reaching the next run's payload, and the bounds on the log.
 
 ## Robustness
 
@@ -755,12 +833,12 @@ coding_agent/
 ├── __init__.py      # public API: run_agent, TOOLS, execute_tool, resolve_max_context, ...
 ├── config.py        # OpenAI client (explicit timeout + max_retries), base URL, model (auto-discoverable), margins, log + session files (proxy settings)
 ├── logger.py        # append-only log.txt logging: everything, uncapped, exceptions + tracebacks
-├── prompts.py       # SYSTEM_PROMPT, on its own so the session replay can read it without importing the loop
+├── prompts.py       # SYSTEM_PROMPT + the handover turn, on their own so the session replay can read them without importing the loop
 ├── proxy.py         # discover the proxy's context window / reasoning support & effort / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
 ├── compaction.py    # conversation compaction: the strategy ladder (summarize / trim / shrink / condense) + scoring (compact_conversation, CompactionError)
 ├── session.py       # session resuming: atomic JSON checkpoints (save_session/load_session) + the validated replay (resume_state/replay_messages/NoSession)
-├── agent.py         # the hand-rolled tool-calling loop (run_agent) + Rich console output
+├── agent.py         # the hand-rolled tool-calling loop (run_agent) + the step budget (StepBudget: the warning, the handover) + Rich console output
 └── tools/
     ├── __init__.py  # re-exports TOOLS / execute_tool / TOOL_FUNCTIONS
     ├── schema.py    # tool schemas (declarative, OpenAI function format)
