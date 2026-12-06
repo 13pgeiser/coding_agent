@@ -13,16 +13,7 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-When the tool is "waiting for model", there is no timeout at all.
-Last night it runned during 10 hours without producing any output.
-
-Please add a configurable timeout and start with 1800s.
-
-You may have to put DEFAULT_PROMPT back to None to make
-all the tests pass. Update AGENTS.md if needed and commit when you're
-done.
-"""
+DEFAULT_PROMPT = None
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "

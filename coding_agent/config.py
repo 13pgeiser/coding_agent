@@ -141,6 +141,18 @@ OUTPUT_MARGIN = 16384
 # wedged proxy cannot cost more than ~2 minutes per attempt.
 TIMEOUT = 120.0
 
+# Upper bound (seconds) on how long a single streamed completion may take in
+# *total*: from the request being sent until the stream finishes. This is the
+# bound for the "waiting for the model" phase -- the SDK's per-phase timeout
+# (``TIMEOUT``) only fires between *chunks*, so a proxy that keeps trickling
+# bytes (or that simply never finishes) can hold a step open forever; a run was
+# once observed sitting in "waiting for the model" for ~10 hours with no output.
+# When the limit is hit the stream is closed and the loop gives up on the step.
+# Set to 1800 (30 minutes) -- long enough for a slow local model to finish a
+# genuinely long generation, short enough that a wedged proxy cannot wedge the
+# whole run overnight. ``None`` disables the bound.
+STREAM_TIMEOUT = 1800.0
+
 # How many times a *failed* proxy request is retried on top of the first
 # attempt. The SDK default is 2 (three total attempts); with a bounded timeout
 # a wedged proxy would then cost up to ~6 minutes per step. Retrying once keeps

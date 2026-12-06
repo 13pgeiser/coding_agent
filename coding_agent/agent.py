@@ -68,6 +68,7 @@ from .config import (
     MAX_STEPS,
     REASONING_EFFORT,
     SESSION_FILE,
+    STREAM_TIMEOUT,
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
@@ -356,9 +357,35 @@ def run_agent(
                     justify="center",
                 )
 
-            message, reasoning, usage = _run_completion(
-                console, messages, reasoning_effort, model, step_no=step + 1
-            )
+            try:
+                message, reasoning, usage = _run_completion(
+                    console, messages, reasoning_effort, model, step_no=step + 1
+                )
+            except StreamTimeoutError as e:
+                # The step exceeded ``config.STREAM_TIMEOUT`` in total: the
+                # stream was closed and nothing was appended to the history
+                # (the assistant turn is added only after a successful
+                # completion). Tell the operator, log it, and keep going --
+                # the checkpoint is untouched (it still holds the state
+                # before this step), so the same step is retried and a crash
+                # now resumes here too. A step that times out is a slow or
+                # wedged proxy, not a broken conversation, so the loop does
+                # not tell the model anything (there is no tool result to
+                # carry the message); the retry is what recovers the run.
+                logger.log(
+                    f"step {step + 1}: completion timed out after "
+                    f"{STREAM_TIMEOUT:.0f}s ({e}); retrying the step"
+                )
+                session.save_session(
+                    session_file, task=task, step=step, messages=messages
+                )
+                console.print(
+                    f"[yellow]Step {step + 1} timed out[/yellow] "
+                    f"({STREAM_TIMEOUT:.0f}s, config.STREAM_TIMEOUT); "
+                    "retrying the step.",
+                    justify="center",
+                )
+                continue
             # The proxy may still reject the effort we negotiated for it (a
             # template that only checks a level once a real conversation is
             # sent): ``_run_completion`` then retries the same request without
@@ -676,6 +703,61 @@ def run_agent(
         # so the process still exits non-zero / the caller still sees it.
         logger.log_exception(f"agent run crashed on task: {task!r}")
         raise
+
+
+class StreamTimeoutError(RuntimeError):
+    """A streamed completion exceeded ``config.STREAM_TIMEOUT`` in total.
+
+    The SDK's per-phase timeout only fires *between* stream chunks, so a proxy
+    that keeps trickling bytes (or never finishes at all) can hold a step open
+    forever -- the "waiting for the model" phase once ran for ~10 hours with no
+    output. ``_run_completion`` raises this (after closing the stream) when the
+    total wall-clock bound is hit; the loop turns it into a clear error for the
+    model through the normal tool-result channel and continues, so a wedged
+    proxy costs one step instead of the whole run.
+    """
+
+
+def _check_stream_deadline(
+    started: float,
+    step_no: int | None,
+    console: Console,
+    messages: list,
+    stream,
+) -> None:
+    """Raise :class:`StreamTimeoutError` once the total step bound is spent.
+
+    Called from the stream loop on every chunk (and once more after it): the
+    bound is a *total* wall-clock limit on one completion, not a per-chunk one.
+    When it fires the stream is closed first, so the wedged connection cannot
+    linger, and the error names the bound and the step.
+    """
+    elapsed = time.monotonic() - started
+    if STREAM_TIMEOUT is None or elapsed <= STREAM_TIMEOUT:
+        return
+    limit = STREAM_TIMEOUT
+    step_label = f"step {step_no}" if step_no else "the completion"
+    logger.log(
+        f"{step_label} exceeded the stream timeout ({elapsed:.0f}s > "
+        f"{limit:.0f}s); closing the stream and aborting the step"
+    )
+    console.print(
+        f"[red]Step {step_no or '?'} timed out[/red]: the model did not "
+        f"finish within {limit:.0f}s "
+        f"(config.STREAM_TIMEOUT); aborting the step.",
+        justify="center",
+    )
+    # Best effort: close the wedged stream so its connection is released.
+    close = getattr(stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as e:  # noqa: BLE001 - closing must never mask the timeout
+            logger.log(f"closing the timed-out stream failed: {e!s}")
+    raise StreamTimeoutError(
+        f"the model did not finish {step_label} within {limit:.0f}s "
+        f"(config.STREAM_TIMEOUT); the request was aborted"
+    )
 
 
 def _abort_resume_step(messages: list, step: int, assistant_step: int) -> int:
@@ -1003,6 +1085,7 @@ def _run_completion(
     global _STREAM_USAGE_ENABLED, last_reasoning_effort_dropped
 
     last_reasoning_effort_dropped = False
+    request_started = time.monotonic()
 
     create_kwargs: dict = {
         "stream": True,
@@ -1102,6 +1185,17 @@ def _run_completion(
 
     try:
         for chunk in stream:
+            # Total wall-clock bound on the step (``config.STREAM_TIMEOUT``).
+            # The SDK's per-phase timeout only fires *between* chunks, so a
+            # proxy that trickles bytes (or never finishes) would otherwise
+            # hold the step open indefinitely -- a run was once seen stuck in
+            # "waiting for the model" for ~10 hours. Check the deadline on
+            # every chunk (and after the loop, for a stream that ended without
+            # ever yielding one) and give up when it is spent.
+            if STREAM_TIMEOUT is not None:
+                _check_stream_deadline(
+                    request_started, step_no, console, messages, stream
+                )
             # The final stream chunk carries the proxy-reported token usage
             # (requested via stream_options) and no choices.
             if getattr(chunk, "usage", None) is not None:
@@ -1158,6 +1252,10 @@ def _run_completion(
                             entry["name"] += fn.name
                         if getattr(fn, "arguments", None):
                             entry["arguments"] += fn.arguments
+        # A stream that finished without ever yielding a chunk is still
+        # subject to the total bound (e.g. one slow chunk right at the end).
+        if STREAM_TIMEOUT is not None:
+            _check_stream_deadline(request_started, step_no, console, messages, stream)
     finally:
         # Finalise the displays (leaving the completed panel on the console),
         # or undo them if the stream died mid-way.

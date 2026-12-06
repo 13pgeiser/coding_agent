@@ -71,7 +71,7 @@ Test layout:
 ```
 tests/
 ├── conftest.py         # shared fixtures (e.g. the tool-call builder)
-├── test_agent.py       # the tool-calling loop (stubbed client), incl. the compaction it must survive and the reasoning-effort negotiation
+├── test_agent.py       # the tool-calling loop (stubbed client), incl. the compaction it must survive, the reasoning-effort negotiation, and the total stream timeout
 ├── test_compaction.py  # compaction: scoring, the four rungs of the ladder (summarize / trim / shrink / condense), and every proxy failure the fallback must survive
 ├── test_config_cli.py  # proxy config + CLI prompt assembly (incl. interactive prompt)
 ├── test_impl.py        # each tool implementation + shared helpers
@@ -99,9 +99,13 @@ nothing), the startup discovery in `run_agent` catches the SDK's
 http://localhost:9931/v1` message naming what to bring up before the run aborts,
 instead of dumping a raw SDK traceback. Every proxy request is also bounded
 explicitly (see *Robustness*): `config.py:TIMEOUT` (default `120` seconds per
-request phase) and `config.py:MAX_RETRIES` (default `1`), passed to `OpenAI(...)`
-— the SDK defaults (a 600 s read timeout, 2 retries) would let a wedged proxy
-cost ~10 minutes per step.
+request phase), `config.py:MAX_RETRIES` (default `1`), passed to `OpenAI(...)`,
+and `config.py:STREAM_TIMEOUT` (default `1800` seconds — the *total* bound on
+one streamed completion, the "waiting for the model" phase; the SDK's per-phase
+timeout only fires between chunks, so a trickling or never-finishing stream
+would otherwise hold the run open indefinitely — it once ran ~10 hours with no
+output) — the SDK defaults (a 600 s read timeout, 2 retries) would let a wedged
+proxy cost ~10 minutes per step.
 
 ## Task / behavior
 
@@ -355,7 +359,22 @@ a single stuck step cost ~10 minutes of silent spinner. The client in
 `config.py` therefore passes an explicit `timeout=TIMEOUT` (default `120.0`
 seconds, applied to every request phase) and `max_retries=MAX_RETRIES` (default
 `1`), so a stuck request fails fast and the worst case per step is two attempts
-of 120 s instead of three of 600 s. And when the proxy is simply not up, the
+of 120 s instead of three of 600 s.
+
+**The "waiting for the model" phase is bounded in total, too.** The SDK's
+per-phase timeout only fires *between* stream chunks, so a proxy that keeps
+trickling bytes (or never finishes at all) can hold a step open forever — a run
+was once observed stuck at "waiting for the model" for ~10 hours with no output.
+`config.py:STREAM_TIMEOUT` (default `1800.0` seconds = 30 minutes; `None`
+disables the bound) is the *total* wall-clock limit on one streamed completion:
+`agent.py:_run_completion` records when the request was sent and checks the
+deadline on every chunk (and once more after the stream ends), and on expiry it
+closes the wedged stream and raises `agent.StreamTimeoutError`. The loop catches
+it per step: nothing was appended to the history (the assistant turn is only
+added after a successful completion) and the checkpoint is untouched, so the
+same step is simply retried — a slow or wedged proxy costs one step, never the
+whole run — and both the timeout and the retry are logged and printed to the
+console (`Step N timed out (1800s, config.STREAM_TIMEOUT); retrying the step.`). And when the proxy is simply not up, the
 startup discovery calls in `run_agent` (model / context window / reasoning
 support) are wrapped in `try/except APIConnectionError`: the operator gets a
 clear `Proxy not reachable at http://localhost:9931/v1 …` line naming what to

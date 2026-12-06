@@ -1407,3 +1407,120 @@ def test_a_compacted_conversation_stays_within_budget(
     for history in record_history[1:]:
         assert tokens_in_messages(history) <= budget
         _replay_valid(history)
+
+
+def test_config_exposes_stream_timeout():
+    """The total step bound is configurable and starts at 1800 s."""
+    from coding_agent import config
+
+    assert config.STREAM_TIMEOUT == 1800.0
+
+
+def test_run_completion_aborts_a_stream_over_the_total_timeout(monkeypatch):
+    """A stream that outlives ``STREAM_TIMEOUT`` in total is aborted.
+
+    The SDK's per-phase timeout only fires *between* chunks, so a proxy that
+    keeps trickling bytes (or never finishes) can hold the "waiting for the
+    model" phase open forever. ``_run_completion`` checks the *total* bound on
+    every chunk and raises ``StreamTimeoutError`` -- after closing the wedged
+    stream -- so the loop can recover instead of hanging.
+    """
+    closed = []
+
+    class _TrickleStream:
+        """Yields one chunk per iteration, forever (a proxy that trickles)."""
+
+        def __init__(self):
+            self.i = 0
+
+        def __iter__(self):
+            while True:
+                self.i += 1
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content=f"tok{self.i}"),
+                            finish_reason=None,
+                        )
+                    ]
+                )
+
+        def close(self):
+            closed.append(True)
+
+    stream = _TrickleStream()
+    monkeypatch.setattr(
+        agent,
+        "client",
+        SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **kw: stream)
+            )
+        ),
+    )
+    monkeypatch.setattr(agent, "STREAM_TIMEOUT", 0.0)
+
+    with pytest.raises(agent.StreamTimeoutError) as excinfo:
+        agent._run_completion(
+            console=Console(),
+            messages=[],
+            reasoning_effort=None,
+            model="m",
+            step_no=1,
+        )
+    assert "STREAM_TIMEOUT" in str(excinfo.value)
+    assert closed == [True]  # the wedged stream was released
+
+
+def test_run_completion_no_timeout_when_disabled(monkeypatch):
+    """``STREAM_TIMEOUT = None`` disables the bound entirely."""
+    monkeypatch.setattr(agent, "STREAM_TIMEOUT", None)
+    monkeypatch.setattr(
+        agent,
+        "client",
+        SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **kw: iter(
+                        [
+                            SimpleNamespace(
+                                choices=[
+                                    SimpleNamespace(
+                                        delta=SimpleNamespace(content="ok"),
+                                        finish_reason="stop",
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+                )
+            )
+        ),
+    )
+    message, _reasoning, _usage = agent._run_completion(
+        console=Console(), messages=[], reasoning_effort=None, model="m"
+    )
+    assert message["content"] == "ok"
+
+
+def test_stream_timeout_retries_the_step_and_recovers(monkeypatch, capsys):
+    """A step that times out does not kill the run: the loop tells the model,
+    keeps the checkpoint at the same step, and retries -- a later completion
+    then finishes the task normally."""
+    calls = []
+
+    def _fake(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise agent.StreamTimeoutError("the model did not finish in 0s")
+        return _message(tool_calls=[]), "", None
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    monkeypatch.setattr(proxy, "resolve_model", lambda model=None: "stub-model")
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    assert len(calls) == 2  # the timed-out step was retried, not abandoned
+    assert "timed out" in out
+    # The run finished normally after the retry.
+    assert "Answer" in out

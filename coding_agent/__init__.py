@@ -7,7 +7,7 @@ Public API::
 
 # Order matters: ``.agent`` defines ``run_agent`` in the package namespace before
 # ``.cli`` (which imports it) is loaded.
-from .agent import SYSTEM_PROMPT, run_agent
+from .agent import SYSTEM_PROMPT, StreamTimeoutError, run_agent
 from .cli import DEFAULT_PROMPT, main
 from .config import (
     BASE_URL,
@@ -20,6 +20,7 @@ from .config import (
     REASONING_EFFORT,
     SESSION_FILE,
     SHELL_TIMEOUT,
+    STREAM_TIMEOUT,
     TIMEOUT,
     TOOL_OUTPUT_MAX_LINES,
     client,
@@ -48,11 +49,13 @@ __all__ = [
     "REASONING_EFFORT",
     "SESSION_FILE",
     "SHELL_TIMEOUT",
+    "STREAM_TIMEOUT",
     "SYSTEM_PROMPT",
     "TIMEOUT",
     "TOOLS",
     "TOOL_FUNCTIONS",
     "TOOL_OUTPUT_MAX_LINES",
+    "StreamTimeoutError",
     "clear_session",
     "client",
     "count_tokens",
