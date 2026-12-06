@@ -11,6 +11,7 @@ the deeper per-implementation cases live in ``test_impl.py``.
 
 import os
 
+from coding_agent.tokenizer import count_tokens
 from coding_agent.tools import TOOL_FUNCTIONS, TOOLS, execute_tool
 
 # The tools the agent exposes; kept in one place so the assertions below are
@@ -82,18 +83,40 @@ class TestExecuteToolDispatch:
 class TestOutputBudget:
     """``execute_tool`` bounds every result to ``OUTPUT_MARGIN`` tokens."""
 
-    def test_output_over_budget_is_discarded(self, tmp_path, monkeypatch):
-        """An over-budget result is replaced by a clear, actionable error."""
+    def test_output_over_budget_is_condensed(self, tmp_path, monkeypatch):
+        """An over-budget result is condensed, not thrown away.
+
+        Discarding it was the other half of the compaction bug: a conversation that
+        had grown past the window could not be trimmed back into it (the protected
+        recent turn alone was the overflow), so the run had to stop. Condensing
+        keeps the conversation compactable *and* still tells the model what the
+        output was and how to ask for more of it.
+        """
         from coding_agent.tools import impl
 
         (tmp_path / "big.txt").write_text("word " * 2000)  # well over 100 tokens
         monkeypatch.setattr(impl, "OUTPUT_MARGIN", 100)
         out = execute_tool("read_file", {"path": str(tmp_path / "big.txt")})
-        assert out.startswith("Error executing read_file:")
-        assert "OUTPUT_MARGIN" in out
-        assert "discarded" in out
-        # The model is told how to retry with a smaller call.
-        assert "targeted" in out
+        # The size is reported, and the output is bounded.
+        assert "2,001 tokens" in out
+        assert "condensed" in out
+        assert count_tokens(out) <= 100
+        # The model is told how to retry with a smaller, more targeted call.
+        assert "smaller scope" in out
+
+    def test_condensed_output_keeps_the_beginning_and_the_end(
+        self, tmp_path, monkeypatch
+    ):
+        """The head (what ran) and the tail (what went wrong) both survive."""
+        from coding_agent.tools import impl
+
+        (tmp_path / "big.txt").write_text(
+            "HEAD-MARKER\n" + "x" * 20_000 + "\nTAIL-MARKER"
+        )
+        monkeypatch.setattr(impl, "OUTPUT_MARGIN", 100)
+        out = execute_tool("read_file", {"path": str(tmp_path / "big.txt")})
+        assert "HEAD-MARKER" in out
+        assert "TAIL-MARKER" in out
 
     def test_output_within_budget_passes_unchanged(self, tmp_path):
         (tmp_path / "small.txt").write_text("tiny")

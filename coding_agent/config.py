@@ -118,13 +118,17 @@ COMPACT_MARGIN = 32768
 # Compaction can only drop the *older* turns (the replay-valid recent suffix
 # -- trailing tool results plus their answering assistant turn -- is always
 # kept), so a single result larger than the compaction budget would make the
-# whole conversation uncompactable and stop the loop. Rather than letting a
-# runaway output (an unbounded grep, a whole large file via read_file, a
-# chatty run_shell) wedge the agent, an over-budget result is discarded and
-# the model gets a clear error message saying how big it was and how to retry
-# with a smaller, more targeted call. Set to 16384 so even the largest single
-# result stays a small fraction of a typical context window (while remaining
-# well under COMPACT_MARGIN, which is the invariant that matters).
+# whole conversation uncompactable. Rather than letting a runaway output (an
+# unbounded grep, a whole large file via read_file, a chatty run_shell) wedge
+# the agent, an over-budget result is *condensed* to a bounded head/tail summary
+# (``coding_agent.compaction.condense_tool_output``): the model keeps the
+# beginning and the end of the output -- where the command, its first results and
+# the error live -- is told how many tokens were dropped and how to ask for the
+# rest with a smaller, more targeted call, and the conversation stays compactable
+# by construction. The full output is always in the log, which is uncapped.
+# Set to 16384 so even the largest single result stays a small fraction of a
+# typical context window (while remaining well under COMPACT_MARGIN, which is the
+# invariant that matters).
 OUTPUT_MARGIN = 16384
 
 # Upper bound (seconds) on how long a single proxy request may block before it

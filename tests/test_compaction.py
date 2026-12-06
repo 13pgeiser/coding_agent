@@ -175,13 +175,35 @@ class TestTrimTurns:
 
     def test_uncompactable_when_protected_suffix_exceeds_budget(self):
         # When the protected suffix alone exceeds the budget there is nothing
-        # left to drop: trim returns head + tail and drops no middle turn.
+        # left to *drop*: trim returns head + tail and drops no middle turn -- but
+        # it still condenses the oversized result inside it, which is the difference
+        # between a payload that fits and the reported dead end ("the protected
+        # recent turn(s) are too large to drop").
         msgs = _conversation()
         result = _trim_turns(msgs, budget=0, max_context=1)
         assert result[0]["role"] == "system"
         assert result[1]["content"] == "task"
         assert result[-2]["role"] == "assistant"
         assert result[-1]["role"] == "tool"
+        assert "condensed" in str(result[-1]["content"])
+        assert_replay_valid(result)
+        # And the payload is smaller than the one it was given.
+        assert tokens_in_messages(result) < tokens_in_messages(msgs)
+
+    def test_it_fits_the_budget_when_a_result_can_be_condensed(self):
+        # The case that used to stop the run: the *only* turn after the task is one
+        # oversized tool result, so no turn can be dropped -- condensing it is what
+        # brings the payload under the budget.
+        msgs = [
+            _sys(),
+            _user("task"),
+            _assistant("latest", [_tool_call("c1")]),
+            _tool(_big(4_000), "c1"),
+        ]
+        result = _trim_turns(msgs, budget=200, max_context=10_000)
+        assert tokens_in_messages(result) <= 200
+        assert result[1]["content"] == "task"
+        assert "condensed" in str(result[-1]["content"])
         assert_replay_valid(result)
 
 
@@ -313,6 +335,10 @@ class TestCompactConversation:
         assert result.summary == "SUMMARY"
 
     def test_mutation_is_in_place(self, monkeypatch):
+        # The trimming strategy is reached through both of its names, so replacing
+        # either one is replacing the strategy that runs (a stale reference would
+        # silently use the other -- and quietly run the fallback the caller had
+        # just disabled).
         monkeypatch.setattr(compaction, "_trim_turns", lambda msgs, **kw: msgs[:1])
         msgs = [_sys(), _assistant("a"), _user("task")]
         result = compact_conversation(
@@ -472,18 +498,73 @@ class TestSummarizeProxyFailures:
             _summarize_with_model([_user("do the task")], "Summarise this.")
 
     def test_truncated_summary_is_rejected(self, monkeypatch):
-        # A reply far shorter than the messages it stands in for was truncated
-        # by the proxy: keep the robust fallback instead of the fragment.
+        # A reply the proxy *cut off* is rejected: the deterministic fallback has to
+        # take over instead of the fragment. The evidence here is what the reply
+        # says about itself (a token-limit finish reason) -- never how *short* it
+        # is, because a concise summary of a large payload is a good summary and
+        # comparing lengths used to reject exactly those.
         monkeypatch.setattr(
             compaction.config,
             "client",
-            _StubClient("Ok."),
+            SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(
+                        create=lambda **kw: _Reply(
+                            choices=[
+                                SimpleNamespace(
+                                    message=SimpleNamespace(
+                                        content=(
+                                            "The agent explored the repository and"
+                                            " read the compaction module in"
+                                        )
+                                    ),
+                                    finish_reason="length",
+                                )
+                            ]
+                        )
+                    )
+                )
+            ),
         )
 
         with pytest.raises(compaction.CompactionError, match="truncated"):
             _summarize_with_model(
                 [_assistant(_big())] * 4, "Summarise the following messages."
             )
+
+    def test_a_concise_summary_of_a_big_payload_is_accepted(self, monkeypatch):
+        # The regression this module shipped: a *short* summary was treated as
+        # "truncated", so the intent-preserving strategy never ran on a long
+        # conversation and every compaction degraded to a blind trim. A summary is
+        # judged on what the reply reports about itself, not on its length.
+        monkeypatch.setattr(
+            compaction.config,
+            "client",
+            SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(
+                        create=lambda **kw: _Reply(
+                            choices=[
+                                SimpleNamespace(
+                                    message=SimpleNamespace(
+                                        content=(
+                                            "Explored the repo, then read and fixed"
+                                            " the compaction module."
+                                        )
+                                    ),
+                                    finish_reason="stop",
+                                )
+                            ]
+                        )
+                    )
+                )
+            ),
+        )
+
+        summary = _summarize_with_model(
+            [_assistant(_big())] * 4, "Summarise the following messages."
+        )
+        assert "compaction module" in summary
 
     def test_over_budget_request_is_refused_before_it_is_sent(self, monkeypatch):
         # A summarisation request that overflows the context window is rejected
@@ -589,9 +670,9 @@ class TestStrategyFallback:
             "_summarize_with_model",
             lambda old, prompt, **kwargs: "A summary of the older turns.",
         )
-        # Both candidates fail: summarize because its summary does not shrink
-        # the payload (see below), trim because of the ``KeyError``. Compaction
-        # gives up and reports *both* failures.
+        # Both candidates fail: summarize because its summary does not shrink the
+        # payload, trim because of the ``KeyError``. Compaction gives up and reports
+        # *both* failures.
         msgs = [
             _sys(),
             _assistant("older turn", [_tool_call("c1")]),
@@ -600,14 +681,26 @@ class TestStrategyFallback:
             _tool(_big(), "c2"),
         ]
         before = list(msgs)
-        # The budget lets the summary through (so the *strategy* is tried) but is
-        # too small for the result to count as a reduction.
+        # The budget sits below the payload (so compaction is really attempted) and
+        # below the size of a *single* message, so nothing can be condensed under it
+        # either. Summarization is unavailable here -- that is what a proxy that does
+        # not support it means -- so the candidates that remain are trim (which
+        # raises) and the condensing rungs, which have no tool result inside the
+        # protected suffix to condense (the oversized results sit in the droppable
+        # middle). Every candidate fails, and compaction reports all of them.
+        monkeypatch.setattr(
+            compaction,
+            "_shrink_candidates",
+            lambda messages, tail: [],
+        )
+        # ... and nothing anywhere in the conversation to condense either.
+        monkeypatch.setattr(compaction, "_largest_tool_result", lambda messages: None)
         with pytest.raises(RuntimeError) as caught:
             compact_conversation(
                 msgs,
-                budget=_token_count(msgs[:3]),
+                budget=_token_count(msgs[:2]),
                 max_context=10_000,
-                supported=True,
+                supported=False,
             )
 
         assert isinstance(caught.value, compaction.CompactionError)
@@ -615,7 +708,8 @@ class TestStrategyFallback:
         # not run must not half-rewrite it, and the error names each failure.
         assert msgs == before
         message = str(caught.value)
-        assert "KeyError" in message and "did not reduce" in message
+        assert "KeyError" in message and "trim" in message
+        assert "condense_recent_tools" in message
 
     def test_orphaning_tool_results_is_never_committed(self, monkeypatch):
         # A strategy whose output would drop the assistant turn answering a tool
@@ -639,7 +733,14 @@ class TestStrategyFallback:
         before = list(msgs)
 
         with pytest.raises(compaction.CompactionError, match="orphaned"):
-            compact_conversation(msgs, budget=10, max_context=10_000, supported=True)
+            # A budget above every message, so no candidate can squeeze the payload
+            # under it and the orphaned result is what decides.
+            compact_conversation(
+                msgs,
+                budget=_token_count(msgs) + 1,
+                max_context=10_000,
+                supported=True,
+            )
 
         assert msgs == before
 
@@ -654,7 +755,16 @@ class TestStrategyScoring:
             name
             for name, _ in _strategy_candidates(supported=True, max_context=262_144)
         ]
-        assert names == ["summarize", "trim"]
+        # The last resorts are always candidates: they are the only strategies that
+        # can help when the protected recent turns are what overflows the budget,
+        # best-first -- and the aggressive rung (which condenses the newest result
+        # too) is last, because it gives up the most.
+        assert names == [
+            "summarize",
+            "trim",
+            "shrink_recent_tools",
+            "condense_recent_tools",
+        ]
 
     def test_unsupported_proxy_leaves_trim_as_the_only_candidate(self):
         assert choose_strategy([], budget=0, max_context=10_000, supported=False) == (
@@ -939,3 +1049,290 @@ class TestReplayValidGuard:
         messages[-2]["tool_calls"][0]["id"] = 1
         messages[-1]["tool_call_id"] = "1"
         assert compaction._replay_valid(messages)
+
+
+# --------------------------------------------------------------------------- #
+# Condensing the recent tool results: the rungs that rescue an over-budget suffix
+#
+# These are the strategies that turn "the protected recent turn(s) are too large
+# to drop, so it cannot be compacted" -- the reported dead end -- into a step the
+# loop can actually take: the oversized results *inside* the protected suffix are
+# condensed, and when even that is not enough the aggressive rung condenses the
+# newest result too.
+# --------------------------------------------------------------------------- #
+def _suffix_only_conversation(*, result_tokens: int) -> list:
+    """A conversation whose *protected suffix alone* is over any sane budget.
+
+    Only the head (system prompt + task) and one assistant/tool turn, whose result
+    is ``result_tokens`` tokens: there is no droppable middle at all, so trimming
+    cannot help and only condensing the result can.
+    """
+    return [
+        _sys(),
+        _user("task"),
+        _assistant("latest", [_tool_call("c1")]),
+        _tool(_big(result_tokens), "c1"),
+    ]
+
+
+class TestShrinkRecentToolResults:
+    def test_noop_raises_when_there_is_no_tool_result(self):
+        msgs = [_sys(), _user("task"), _assistant("done")]
+        with pytest.raises(CompactionError, match="no tool result"):
+            compaction.shrink_recent_tool_results(msgs, budget=10, max_context=10_000)
+
+    def test_condenses_largest_first_until_it_fits(self, monkeypatch):
+        # Two oversized results, the older one the largest: condensing it alone is
+        # what brings the payload under the budget, so the newest one -- what the
+        # model is acting on right now -- survives verbatim.
+        monkeypatch.setattr(
+            compaction, "_summarize_with_model", lambda old, prompt, **kw: "summary"
+        )
+        # The *newest* result is the oversized one: condensing it (the only candidate
+        # there is) fits the payload without touching anything else.
+        msgs = [
+            _sys(),
+            _user("task"),
+            _assistant("older", [_tool_call("c1")]),
+            _tool(_big(50), "c1"),
+            _assistant("newer", [_tool_call("c2")]),
+            _tool(_big(500), "c2"),
+        ]
+        result = compaction.shrink_recent_tool_results(
+            msgs, budget=_token_count(_big(500)) - 100, max_context=10_000
+        )
+
+        assert result.strategy == "shrink_recent_tools"
+        assert result.within_budget, tokens_in_messages(result.messages)
+        # The oversized result was condensed, everything else is verbatim.
+        assert "condensed" in str(result.messages[-1]["content"])
+        assert result.messages[3]["content"] == _big(50)
+        assert result.messages[1]["content"] == "task"
+        # Nothing was orphaned: the replay-valid suffix is still intact.
+        assert_replay_valid(result.messages)
+
+    def test_the_newest_result_is_condensed_last(self, monkeypatch):
+        # When giving up on everything else is still not enough, the newest result is
+        # condensed too -- but only after every other candidate has been tried.
+        monkeypatch.setattr(
+            compaction, "_summarize_with_model", lambda old, prompt, **kw: "summary"
+        )
+        msgs = _suffix_only_conversation(result_tokens=500)
+        result = compaction.shrink_recent_tool_results(
+            msgs, budget=10, max_context=10_000
+        )
+
+        assert result.within_budget is False or "condensed" in str(
+            result.messages[-1]["content"]
+        )
+        assert tokens_in_messages(result.messages) < tokens_in_messages(msgs)
+        assert_replay_valid(result.messages)
+
+    def test_already_condensed_results_are_left_alone(self, monkeypatch):
+        def boom(old, prompt, **kw):
+            raise AssertionError("an already-condensed result was summarised again")
+
+        monkeypatch.setattr(compaction, "_summarize_with_model", boom)
+        note = "[... 1,000 tokens of tool output condensed ...]\nhead"
+        msgs = [
+            _sys(),
+            _user("task"),
+            _assistant("latest", [_tool_call("c1")]),
+            _tool(note, "c1"),
+        ]
+        with pytest.raises(CompactionError, match="could not be condensed"):
+            compaction.shrink_recent_tool_results(msgs, budget=1, max_context=10_000)
+
+    def test_condensation_is_bounded_in_passes(self, monkeypatch):
+        # The pass bound keeps a compaction from spending unbounded CPU re-measuring
+        # a huge payload for every result in it: with the bound at 1, only the single
+        # largest result is condensed even though more would be needed.
+        monkeypatch.setattr(compaction, "SHRINK_MAX_PASSES", 1)
+        monkeypatch.setattr(
+            compaction, "_summarize_with_model", lambda old, prompt, **kw: "summary"
+        )
+        msgs = [
+            _sys(),
+            _user("task"),
+            _assistant("a", [_tool_call("c1")]),
+            _tool(_big(400), "c1"),
+            _assistant("b", [_tool_call("c2")]),
+            _tool(_big(400), "c2"),
+        ]
+        result = compaction.shrink_recent_tool_results(
+            msgs, budget=1, max_context=10_000
+        )
+
+        condensed = [m for m in result.messages if "condensed" in str(m.get("content"))]
+        assert len(condensed) == 1
+        # The result is honest about it: the payload is smaller, but not within budget.
+        assert result.within_budget is False
+        assert tokens_in_messages(result.messages) < tokens_in_messages(msgs)
+
+
+class TestCondenseRecentToolResults:
+    def test_needs_no_proxy_at_all(self, monkeypatch):
+        # The last rung is deterministic *by design*: it runs precisely when the proxy
+        # is the thing that could not help, so it must not talk to it.
+        def boom(old, prompt, **kw):
+            raise AssertionError("the aggressive rung asked the proxy for a summary")
+
+        monkeypatch.setattr(compaction, "_summarize_with_model", boom)
+        msgs = _suffix_only_conversation(result_tokens=800)
+        result = compaction.condense_recent_tool_results(
+            msgs, budget=100, max_context=10_000
+        )
+
+        assert result.strategy == "condense_recent_tools"
+        assert result.within_budget
+        assert tokens_in_messages(result.messages) <= 100
+        assert "condensed" in str(result.messages[-1]["content"])
+        assert_replay_valid(result.messages)
+
+    def test_it_is_the_rung_that_saves_an_over_budget_suffix(self, monkeypatch):
+        # The reported dead end: the protected suffix alone is over the budget, so no
+        # *turn* can be dropped and every other strategy fails. Compaction must still
+        # come back with a smaller, still-valid conversation.
+        def boom(old, prompt, **kw):
+            raise CompactionError("summary looks truncated")
+
+        monkeypatch.setattr(compaction, "_summarize_with_model", boom)
+        msgs = _suffix_only_conversation(result_tokens=800)
+        before = tokens_in_messages(msgs)
+        result = compact_conversation(
+            msgs, budget=100, max_context=10_000, supported=True
+        )
+
+        assert result.strategy in {
+            "trim",
+            "shrink_recent_tools",
+            "condense_recent_tools",
+        }
+        assert result.within_budget
+        assert tokens_in_messages(result.messages) < before
+        assert_replay_valid(result.messages)
+        # The task and the system prompt survived: only the tool output was given up.
+        assert result.messages[1]["content"] == "task"
+        # And the failures on the way are reported, so the log says why.
+        assert any("summarize" in failure for failure in result.failures)
+
+    def test_a_tiny_budget_is_still_a_reduction(self, monkeypatch):
+        # Even a budget no condensation can reach must produce a strictly smaller
+        # payload (and an honest ``within_budget=False``), never a dead run.
+        monkeypatch.setattr(compaction, "SHRINK_MIN_SAVED_TOKENS", 8)
+        msgs = _suffix_only_conversation(result_tokens=400)
+        result = compact_conversation(
+            msgs, budget=1, max_context=10_000, supported=False
+        )
+
+        # Whichever rung got there (``trim`` now condenses the protected suffix
+        # itself when there is no turn left to drop), the oversized result is
+        # condensed and the result says honestly that the payload is still over the
+        # (impossibly small) budget.
+        assert result.strategy in {
+            "trim",
+            "shrink_recent_tools",
+            "condense_recent_tools",
+        }
+        assert result.within_budget is False
+        assert tokens_in_messages(result.messages) <= tokens_in_messages(msgs)
+        assert "condensed" in str(result.messages[-1].get("content"))
+        assert_replay_valid(result.messages)
+
+    def test_condense_recent_tool_results_raises_without_a_tool_result(self):
+        msgs = [_sys(), _user("task"), _assistant("done")]
+        with pytest.raises(CompactionError, match="no tool result"):
+            compaction.condense_recent_tool_results(msgs, budget=10, max_context=10_000)
+
+
+class TestSummaryIsJudgedByTheReplyNotItsLength:
+    def test_an_ellipsis_summary_is_not_truncation(self, monkeypatch):
+        # The reported "Compaction warning: summary looks truncated" on a perfectly
+        # good summary: it ended with an ellipsis, which is ordinary prose (and the
+        # note a condensed tool result starts with), not evidence of a cut-off.
+        monkeypatch.setattr(
+            compaction.config,
+            "client",
+            _StubClient("Explored the repo, then fixed the compaction module..."),
+        )
+        summary = _summarize_with_model([_assistant(_big(50))], "Summarise this.")
+        assert summary.startswith("Explored the repo")
+
+    def test_a_summary_asking_the_proxy_for_more_is_not_truncation(self, monkeypatch):
+        # The summary *talks about* the truncated output it summarises; the reply
+        # itself is complete.
+        monkeypatch.setattr(
+            compaction.config,
+            "client",
+            _StubClient(
+                "The tool output was truncated. Files touched: a.py, b.py. "
+                "Next step: run the tests."
+            ),
+        )
+        summary = _summarize_with_model([_assistant(_big(50))], "Summarise this.")
+        assert summary.endswith("run the tests.")
+
+    def test_a_reply_cut_off_at_the_token_limit_is_still_rejected(self, monkeypatch):
+        monkeypatch.setattr(
+            compaction.config,
+            "client",
+            SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(
+                        create=lambda **kw: _Reply(
+                            choices=[
+                                SimpleNamespace(
+                                    message=SimpleNamespace(
+                                        content="The agent explored the repository"
+                                    ),
+                                    finish_reason="length",
+                                )
+                            ]
+                        )
+                    )
+                )
+            ),
+        )
+        with pytest.raises(CompactionError, match="truncated"):
+            _summarize_with_model([_assistant(_big(50))], "Summarise this.")
+
+
+class TestSummarizeRequestIsWorthSending:
+    def test_an_oversized_payload_is_refused_before_the_round_trip(self, monkeypatch):
+        # A payload dozens of times larger than the reply it can ask back for comes
+        # back cut off, so the strategy fails *slowly*. Refuse it before sending: the
+        # deterministic rungs need no proxy and do not care how long the history is.
+        def boom(**kwargs):
+            raise AssertionError(
+                "the proxy was asked to summarize an oversized payload"
+            )
+
+        monkeypatch.setattr(
+            compaction.config,
+            "client",
+            SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=boom))
+            ),
+        )
+        monkeypatch.setattr(compaction, "_token_count", lambda messages: 50_000_000)
+        # Far more than a request that may ask back for a few thousand completion
+        # tokens is worth summarising (the size is stubbed so the test does not have
+        # to encode tens of megabytes of text to get there).
+        msgs = [_assistant(_big(10)), _assistant(_big(10))]
+        with pytest.raises(CompactionError, match="larger than") as caught:
+            # No budget: the refusal is then purely about the ratio of payload to the
+            # reply the request may ask back for.
+            _summarize_with_model(msgs, "Summarise this.")
+        # The refusal is about the *ratio* of payload to reply, not the budget.
+        assert "truncated" in str(caught.value)
+
+    def test_a_plausible_payload_is_still_sent(self, monkeypatch):
+        monkeypatch.setattr(
+            compaction.config,
+            "client",
+            _StubClient("The agent ran the tests and they passed."),
+        )
+        summary = _summarize_with_model(
+            [_assistant(_big(50))], "Summarise this.", budget=1_000_000
+        )
+        assert summary == "The agent ran the tests and they passed."

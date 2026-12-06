@@ -21,6 +21,8 @@ from rich.console import Console
 
 from coding_agent import agent, compaction, proxy
 from coding_agent.agent import SYSTEM_PROMPT, run_agent
+from coding_agent.config import COMPACT_MARGIN as _COMPACT_MARGIN
+from coding_agent.tokenizer import tokens_in_messages
 
 # A plausible context window for the stubbed discovery in these tests.
 _STUB_CONTEXT = 262144
@@ -1190,31 +1192,35 @@ def test_reasoning_probe_failure_falls_back_to_trim(
     _replay_valid(record_history[-1])
 
 
-def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
-    """A tool result too large to compact stops the loop rather than sending a
-    request that overflows the proxy's context window.
+def test_recovers_when_the_recent_turn_alone_exceeds_budget(monkeypatch, capsys):
+    """A tool result larger than the budget no longer stops the run.
 
-    Compaction can only drop the *older* turns; when a single recent turn (here
-    a tool result larger than the compaction budget) alone exceeds the budget,
-    trimming cannot make the conversation fit. The loop must stop on the next
-    step instead of requesting a completion the proxy would reject.
+    This was the reported failure: *"the protected recent turn(s) are too large to
+    drop, so it cannot be compacted to fit"*. Compaction protects the replay-valid
+    recent suffix, so when that suffix alone overflowed the budget there was
+    nothing left to drop and the loop stopped -- throwing away a run that had a
+    smaller, still-valid payload in hand. The oversized result is now *condensed*
+    (head/tail, since the stubbed tools cannot reach a proxy for a summary), the
+    loop says so, and it continues on the reduced payload instead of stopping.
     """
     from coding_agent.config import COMPACT_MARGIN
 
+    _STUB_CONTEXT = 262144
     # A single tool result large enough, on its own, to exceed the compaction
-    # budget (~229k tokens); trimming cannot drop the recent turn, so the loop
-    # must stop rather than request a completion the proxy would reject.
+    # budget (~229k tokens): no *turn* can be dropped to make room for it.
     huge_result = "word " * (COMPACT_MARGIN * 10)  # ~320k tokens, over budget
 
     message = _message(tool_calls=[_tool_call("c1", "run_shell")])
-    calls = {"n": 0}
+    sent: list[list] = []
+    # Bound the run: the loop is capped so this test does not depend on how many
+    # steps the (stubbed) model keeps requesting tools for.
+    monkeypatch.setattr(agent, "MAX_STEPS", 3)
 
-    def _fake(_messages, reasoning_effort, console=None, model=None, step_no=None):
-        # Only the first completion (which requests the tool call) is allowed;
-        # any further one would be the doomed request the fix must avoid.
-        if calls["n"] > 0:
-            raise AssertionError("doomed request after over-budget state")
-        calls["n"] += 1
+    def _fake(*args, **kwargs):
+        messages = next(
+            a for a in (*args, *kwargs.values()) if isinstance(a, list) and a
+        )
+        sent.append(list(messages))
         return message, "", None
 
     with (
@@ -1224,7 +1230,19 @@ def test_stops_when_recent_turn_exceeds_budget(monkeypatch, capsys):
         run_agent("task")
 
     out = capsys.readouterr().out
-    assert "cannot be compacted" in out
+    # The oversized result was condensed rather than dropped or fatal, and the loop
+    # went on with the payload that resulted instead of stopping with "the protected
+    # recent turn(s) are too large to drop, so it cannot be compacted".
+    assert "condensed" in out
+    assert "cannot be compacted" not in out
+    assert "Compaction warning" not in out
+    assert len(sent) > 1, "the loop stopped instead of continuing"
+    # Every request stays replay-valid, and no request is sent over the budget: the
+    # conversation was actually compacted into it (the old behaviour was to send a
+    # 320k-token request against a 163k window, every step, until the run died).
+    _replay_valid(sent[-1])
+    budget = _STUB_CONTEXT - COMPACT_MARGIN
+    assert tokens_in_messages(sent[-1]) <= budget, tokens_in_messages(sent[-1])
 
 
 # --------------------------------------------------------------------------- #
@@ -1360,3 +1378,32 @@ class TestReasoningEffortNegotiation:
                 messages=[], reasoning_effort="medium", console=Console(), model="m"
             )
         assert agent.last_reasoning_effort_dropped is False
+
+
+def test_a_compacted_conversation_stays_within_budget(
+    monkeypatch, capsys, record_history
+):
+    """The reported failure: the loop kept sending requests over the window.
+
+    *"The conversation still exceeds the compaction budget after compaction
+    (163,965 / 163,840 tokens); the protected recent turn(s) are too large to drop,
+    so it cannot be compacted to fit"* -- every step over the budget, every step
+    refused (or truncated) by the proxy, until the run died. Compaction now has rungs
+    that can *condense* the protected suffix (and a trim that condenses it when there
+    is no turn left to drop), so a conversation with an oversized tool result is
+    actually brought under the budget and the loop carries on inside it.
+    """
+    _install_summary(monkeypatch, "The agent ran a shell command and read its output.")
+
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    budget = _STUB_CONTEXT - _COMPACT_MARGIN
+    # Every request the loop made *after* the first compaction fits the budget: no
+    # "still over the compaction budget" warning, and no dead run.
+    assert "still over the compaction budget" not in out
+    assert "Compaction warning" not in out
+    assert "compacted (" in out
+    for history in record_history[1:]:
+        assert tokens_in_messages(history) <= budget
+        _replay_valid(history)

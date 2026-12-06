@@ -18,11 +18,16 @@ from contextlib import suppress
 from typing import Any
 
 from .. import logger
+from ..compaction import condense_tool_output
 from ..config import OUTPUT_MARGIN, SHELL_KILL_GRACE, SHELL_TIMEOUT
-from ..tokenizer import count_tokens
 
 # Matches a unified-diff hunk header, e.g. ``@@ -1,3 +1,4 @@``.
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+# The prefix every normalised tool failure carries (``execute_tool`` turns any
+# exception into ``"Error executing {name}: ..."``), used to keep an error from
+# being condensed like a tool's output.
+_ERROR_PREFIX = "Error executing "
 
 
 # --------------------------------------------------------------------------- #
@@ -487,9 +492,12 @@ TOOL_FUNCTIONS: dict[str, Callable[[dict[str, Any]], str]] = {
 def execute_tool(name: str, args: dict[str, Any]) -> str:
     """Run a named tool with the given arguments and return its result string.
 
-    Every result is bounded by :func:`_bound_output` before it is returned, so
-    no tool can hand back an output larger than ``config.py:OUTPUT_MARGIN``
-    tokens.
+    Every result is bounded by :func:`_bound_output` before it is returned, so no
+    tool can hand back an output larger than ``config.py:OUTPUT_MARGIN`` tokens:
+    an over-budget result is *condensed* to a bounded head/tail summary (see
+    :func:`coding_agent.compaction.condense_tool_output`) instead of being fed to
+    the model verbatim, which is what keeps any single tool result small enough
+    for compaction to be able to compact the conversation around it.
     """
     logger.log(f"tool call: {name}({args!r})")
     handler = TOOL_FUNCTIONS.get(name)
@@ -511,27 +519,25 @@ def execute_tool(name: str, args: dict[str, Any]) -> str:
 def _bound_output(name: str, result: str) -> str:
     """Return ``result`` unchanged, unless it exceeds ``OUTPUT_MARGIN`` tokens.
 
-    An over-budget result is replaced by a clear error (in the same
-    ``"Error executing {name}: ..."`` format every tool uses) that tells the
-    model how big the output was, why it was discarded, and how to retry with
-    a smaller, more targeted call -- so the model always knows exactly what
-    happened and can recover instead of getting nothing back.
+    An over-budget result is **condensed**, not discarded: it keeps the beginning
+    and the end of its text (where the command, its first results and the error
+    live), states how many tokens were dropped, and tells the model how to ask for
+    the rest -- so the model still learns something from the call it made instead
+    of only that its output was too big.
+
+    Discarding it outright was the other half of the compaction bug: a conversation
+    that had grown to hundreds of thousands of tokens could not be trimmed into the
+    proxy's window at all, so the loop had to stop with "the conversation still
+    exceeds the compaction budget". Condensing at ingestion time keeps the
+    conversation trimmable by construction. The full output is always in the log
+    (``log.txt``), which is uncapped by design.
+
+    Tool *errors* are exempt: they are never large (the implementation produces
+    them), and replacing one with a bound error would hide what actually went wrong.
     """
-    tokens = count_tokens(result)
-    if tokens <= OUTPUT_MARGIN:
+    if result.startswith(_ERROR_PREFIX):
         return result
-    logger.log(
-        f"tool {name} output was {tokens} tokens, exceeding the {OUTPUT_MARGIN}-"
-        "token OUTPUT_MARGIN budget; the result was replaced with an error"
-    )
-    return (
-        f"Error executing {name}: output was {tokens} tokens, exceeding the "
-        f"{OUTPUT_MARGIN}-token OUTPUT_MARGIN budget, so it was discarded to "
-        "keep the conversation within the proxy's context window. Retry with "
-        "a smaller, more targeted call: read a line range instead of the whole "
-        "file, pipe through head/tail/grep, narrow the glob pattern, or "
-        "redirect the output to a file and read it in parts."
-    )
+    return condense_tool_output(name, result, OUTPUT_MARGIN)
 
 
 # --------------------------------------------------------------------------- #

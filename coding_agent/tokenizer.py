@@ -18,6 +18,7 @@ raises.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import cast
 
@@ -29,6 +30,23 @@ _ENCODING_NAME = "cl100k_base"
 # Memoised encoders keyed by encoding name, so repeated calls do not rebuild
 # the (comparatively expensive) encoder every time.
 _ENCODERS: dict[str, tiktoken.Encoding] = {}
+
+# Memoised token counts, keyed by ``(encoding_name, text)``.
+#
+# Counting is not free: a single ``cl100k_base`` encode of a large tool result
+# takes tens of milliseconds, and compaction re-counts the *whole* payload after
+# every candidate strategy, per message, per turn -- which on a conversation that
+# has grown to hundreds of thousands of tokens meant minutes of pure CPU inside a
+# single step (a compacting loop that looked wedged). Tool results repeat
+# heavily (a file read twice, a test run re-run, a head of the same log), so a
+# bounded LRU turns almost all of those repeats into a dict lookup.
+#
+# The cache is deliberately small and bounded: it must never grow without limit
+# in a long run, and a bounded dict already removes the repeated encodes that
+# dominate. ``count_tokens`` is a pure function of its arguments, so caching it
+# cannot change a result -- only how long it takes.
+_COUNT_CACHE_MAX_ENTRIES = 2048
+_COUNT_CACHE: OrderedDict[tuple[str, str], int] = OrderedDict()
 
 
 def new_tokenizer(encoding_name: str = _ENCODING_NAME):
@@ -63,10 +81,28 @@ def count_tokens(text: object, encoding_name: str = _ENCODING_NAME) -> int:
     Accepts ``str``, ``bytes`` (or any other object, which is ``str``-cast);
     the latter is normalised so that binary or non-UTF-8 tool output can be
     counted without raising. An empty value counts as zero tokens.
+
+    The result is memoised (see ``_COUNT_CACHE``): compaction counts the same
+    payload over and over while it tries candidate strategies, and re-encoding a
+    large tool result on every one of those passes is what made a compaction
+    step take minutes. Only strings are cached -- the cache key must not depend
+    on a per-object ``__eq__`` a foreign object might give it.
     """
     if not text:
         return 0
-    return len(new_tokenizer(encoding_name).encode(_to_text(text)))
+    cacheable = isinstance(text, str)
+    key = (encoding_name, text) if cacheable else None
+    if key is not None:
+        cached = _COUNT_CACHE.get(key)
+        if cached is not None:
+            _COUNT_CACHE.move_to_end(key)
+            return cached
+    tokens = len(new_tokenizer(encoding_name).encode(_to_text(text)))
+    if key is not None:
+        _COUNT_CACHE[key] = tokens
+        if len(_COUNT_CACHE) > _COUNT_CACHE_MAX_ENTRIES:
+            _COUNT_CACHE.popitem(last=False)
+    return tokens
 
 
 def tokens_in_messages(

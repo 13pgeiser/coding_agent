@@ -325,38 +325,36 @@ def run_agent(
             # task going without overflowing the context window.
             _maybe_compact(console, messages, max_context, model=model, budget=budget)
 
-            # Verify the payload in *tokens* (not messages) after compaction:
-            # token size per turn is uneven, so a compaction's reduced message
-            # count is no proof that the payload now fits the budget. Re-measure
-            # here -- ``sent_tokens`` was taken *before* compaction and is stale
-            # once history was replaced -- so a reported "successful" compaction
-            # only lets the loop proceed when it is provably within budget.
-            # Compaction can only drop the *older* turns -- the replay-valid
-            # recent suffix is protected -- so if a single recent turn (e.g. a
-            # very large tool result) already exceeds the compaction budget,
-            # trimming keeps it and the payload still overflows. The conversation
-            # therefore cannot be compacted to fit, so stop here rather than
-            # sending a request the proxy would reject for exceeding its context
-            # window.
+            # Re-measure the payload in *tokens* after compaction: token size per
+            # turn is uneven, so a compaction's reduced message count is no proof
+            # that the payload now fits the budget (and ``sent_tokens`` was taken
+            # before compaction, so it is stale once history was replaced).
+            #
+            # When the payload is *still* over the budget, the conversation has
+            # been reduced as far as it can be -- compaction protects the system
+            # prompt, the user task and the replay-valid recent suffix, and
+            # condenses the oversized tool results inside that suffix as its last
+            # resort. Stopping the run would throw away everything the model has
+            # done, so instead the loop says so and sends the request anyway: the
+            # payload is smaller than it was, and a proxy that refuses it answers
+            # with an error the loop can report rather than a silently dead run.
             sent_tokens = tokens_in_messages(messages)
             if sent_tokens > budget:
                 logger.log(
-                    f"stopped: conversation still exceeds the compaction budget "
-                    f"after compaction ({sent_tokens:,} / {budget:,} tokens); the "
-                    "protected recent turn(s) alone are too large to drop, so the "
-                    "conversation cannot be compacted to fit"
+                    f"conversation is still over the compaction budget after "
+                    f"compaction ({sent_tokens:,} / {budget:,} tokens); the "
+                    "protected turns (system prompt, task, replay-valid recent "
+                    "suffix) cannot be dropped further, so continuing on the "
+                    "reduced payload"
                 )
                 console.print(
-                    f"[yellow]Stopped[/yellow]: The conversation still exceeds "
-                    f"the compaction budget after compaction ({sent_tokens:,} / "
-                    f"{budget:,} tokens); the protected recent turn(s) are too "
-                    "large to drop, so it cannot be compacted to fit within the "
-                    "proxy's context window.",
+                    f"[yellow]Warning[/yellow]: the conversation is still over "
+                    f"the compaction budget after compaction "
+                    f"({sent_tokens:,} / {budget:,} tokens); the protected "
+                    "recent turns cannot be dropped further, so the request is "
+                    "sent on the reduced payload.",
                     justify="center",
                 )
-                session.clear_session(session_file)
-                logger.log(f"session stopped (uncompactable); removed {session_file}")
-                return
 
             message, reasoning, usage = _run_completion(
                 console, messages, reasoning_effort, model, step_no=step + 1
@@ -803,11 +801,12 @@ def _maybe_compact(
     step away from saving it. So *any* exception becomes a warning: the failure
     (with its traceback) is logged, the operator is told, and the run continues.
 
-    A returned result only proves the conversation *shrank* (in tokens); it may
-    still exceed the budget when the protected recent turn(s) alone are too
-    large to drop. The caller therefore re-measures the payload in tokens after
-    compaction and stops the run when it still does not fit, so the loop never
-    proceeds on a compaction it cannot verify is within budget.
+    A returned result only proves the conversation *shrank*; whether it is now
+    within the budget is reported by :attr:`CompactionResult.within_budget` and
+    re-measured by the caller. When the protected turns alone (system prompt, user
+    task, replay-valid recent suffix -- with the oversized tool results inside it
+    condensed) still do not fit, the caller continues on the reduced payload rather
+    than stopping a run whose conversation it could not shrink any further.
     """
     if budget is None:
         budget = max_context - COMPACT_MARGIN
@@ -820,12 +819,35 @@ def _maybe_compact(
         f"context budget exceeded ({used:,} tokens > {budget:,} budget); compacting"
     )
 
+    if budget <= 0:
+        # The *margin* is larger than the context window (a stubbed discovery in a
+        # test, or a model whose window is smaller than ``COMPACT_MARGIN``): there is
+        # no payload that could fit, so no compaction could ever help. Saying "the
+        # conversation could not be compacted" here would be a lie -- the loop
+        # continues on the payload it has and lets the proxy answer.
+        logger.log(
+            f"the compaction budget is not positive ({budget:,} tokens: "
+            f"max_context={max_context:,}, COMPACT_MARGIN={COMPACT_MARGIN:,}); "
+            "nothing can be compacted to fit, continuing on the payload as it is"
+        )
+        console.print(
+            f"[yellow]Warning[/yellow]: the compaction budget is not positive "
+            f"({budget:,} tokens), so no compaction can make the conversation fit; "
+            "continuing on the payload as it is.",
+            justify="center",
+        )
+        return None
+
     # Not enough turns to compact (system prompt + task only).
     if len(messages) <= 2:
-        logger.log("stopped: context budget exhausted with no conversation to compact")
+        logger.log(
+            "nothing to compact: the conversation is the system prompt and the task "
+            "only, and it is already over the budget"
+        )
         console.print(
-            "[yellow]Stopped[/yellow]: Context budget exhausted with no "
-            "conversation to compact.",
+            "[yellow]Warning[/yellow]: the conversation is only the system prompt "
+            "and the task, and it is already over the compaction budget, so there "
+            "is nothing to compact.",
             justify="center",
         )
         return None
@@ -877,6 +899,17 @@ def _maybe_compact(
         f"({result.dropped_tokens} tokens -> {result.kept_count} message(s))",
         style="yellow",
     )
+    # A compaction that could not reach the budget says so here, instead of leaving
+    # the operator to read it out of the loop's next warning: the payload is as small
+    # as this conversation can be made while the system prompt, the task and the
+    # replay-valid recent turn(s) stay intact.
+    if not result.within_budget:
+        console.print(
+            f"[yellow]Warning[/yellow]: compaction reduced the conversation as far "
+            f"as it can ({result.strategy}), but the protected recent turn(s) alone "
+            "are larger than the budget.",
+            style="yellow",
+        )
     return result
 
 

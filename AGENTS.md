@@ -72,7 +72,7 @@ Test layout:
 tests/
 ├── conftest.py         # shared fixtures (e.g. the tool-call builder)
 ├── test_agent.py       # the tool-calling loop (stubbed client), incl. the compaction it must survive and the reasoning-effort negotiation
-├── test_compaction.py  # compaction: scoring, trim/summarize, and every proxy failure the fallback must survive
+├── test_compaction.py  # compaction: scoring, the four rungs of the ladder (summarize / trim / shrink / condense), and every proxy failure the fallback must survive
 ├── test_config_cli.py  # proxy config + CLI prompt assembly (incl. interactive prompt)
 ├── test_impl.py        # each tool implementation + shared helpers
 ├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
@@ -137,7 +137,7 @@ cost ~10 minutes per step.
   - `grep` (search file contents for a regex, returning `path:line:content` per match)
   - `delete_file` (delete a file)
   - `apply_patch` (apply a unified-diff patch to a file)
-- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is fed back to the model unless it exceeds `config.py:OUTPUT_MARGIN` tokens, in which case the model gets a clear error instead (see *Robustness*); only the portion printed to the console is line-capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
+- Loop is capped at `max_steps=MAX_STEPS` (500, set in `config.py`); stop when the model stops requesting tools. Responses are **streamed**, so the model's *reasoning* ("thinking") is shown live in the console as it is produced. Reasoning fragments are handled under both conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style proxies (this repo's local proxy) surface each fragment under ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays either way. A tool's full output is fed back to the model unless it exceeds `config.py:OUTPUT_MARGIN` tokens, in which case a bounded head/tail **condensation** of it is fed back instead (see *Robustness*); only the portion printed to the console is line-capped (see `config.py:TOOL_OUTPUT_MAX_LINES`, default 50 lines).
 
 ## Console output
 
@@ -223,11 +223,11 @@ What is logged:
   fallback);
 - the model's full reasoning and full content for every step (no cap);
 - every tool call (name + full arguments) and its full result (no cap),
-  including tool errors and output discarded for exceeding `OUTPUT_MARGIN`;
+  including tool errors and the full output condensed for exceeding `OUTPUT_MARGIN`;
 - per-step context usage;
-- every compaction decision (strategy scores, outcome) and every stop/abort
-  reason (max steps, uncompactable conversation, compaction failure, the
-  graceful Ctrl-C abort).
+- every compaction decision (strategy scores, outcome, whether the payload is
+  within the budget afterwards) and every stop/abort reason (max steps, compaction
+  failure, the graceful Ctrl-C abort);
 
 Exceptions and crashes are appended too, with their full tracebacks, to help
 future improvements and debugging sessions:
@@ -285,7 +285,7 @@ be picked up where it stopped, instead of restarting from scratch:
   the current prompt, or a *corrupt* file, is discarded and the run starts
   fresh.
 - **Cleanup.** A run that ends (final answer, the empty-turn reasoning
-  fallback, max steps, or an uncompactable conversation) *removes* the file,
+  fallback, or max steps) *removes* the file,
   so the next run starts fresh. A crash leaves it in place, and a graceful
   Ctrl-C abort (see above) re-writes it for the exact abort point before
   leaving it in place too -- either way that is precisely what makes the next
@@ -390,15 +390,19 @@ recent suffix is always kept, see *Context window / compaction*) -- so a single
 result that large on its own would make the
 whole conversation uncompactable and stop the loop. To keep every result
 compactable by construction, `execute_tool` (the single choke point every tool
-result passes through) counts every output and replaces anything over
-`OUTPUT_MARGIN` with a clear, actionable error in the usual
-`Error executing {name}: ...` format: it names the tool, the token size, that
-the output was discarded to protect the context window, and how to retry with
-a smaller, more targeted call (a line range instead of the whole file,
-`head`/`tail`/`grep`, a narrower glob, or redirecting to a file and reading it
-in parts). `OUTPUT_MARGIN` is deliberately much smaller than `COMPACT_MARGIN`
-so any single result always fits even when the conversation is already nearly
-full. Tool *errors* (never large) pass through unbounded.
+result passes through) counts every output and **condenses** anything over
+`OUTPUT_MARGIN` (`compaction.py:condense_tool_output`) instead of feeding it to
+the model verbatim or throwing it away: the result keeps the beginning and the end
+of its text (where the command, its first results and the error live), states how
+many tokens were dropped, and tells the model how to ask for the rest (a line
+range instead of the whole file, `head`/`tail`/`grep`, a narrower glob, or
+redirecting to a file and reading it in parts). Discarding it outright was the
+other half of the compaction bug: the model learned nothing from the call it had
+made, and a conversation that had already grown past the window could not be
+trimmed back into it. `OUTPUT_MARGIN` is deliberately much smaller than
+`COMPACT_MARGIN` so any single result always fits even when the conversation is
+already nearly full. Tool *errors* (never large) pass through unbounded, and the
+full output of every call is always in `log.txt`, which is uncapped by design.
 
 ## Context window / compaction
 
@@ -439,9 +443,16 @@ spent it compacts (compressing older turns) before requesting the next step.
   compacts before the next step.
 - **Tool-output margin** is a separate, much smaller budget, `config.py:OUTPUT_MARGIN`
   (default `16384`): every tool result is bounded to it before it is fed back to
-  the model, so any single result always fits in the context window and is
-  always something compaction could still protect (see *Robustness*). This is
+  the model -- an over-budget result is *condensed* to a bounded head/tail summary,
+  not discarded (see *Robustness*) -- so any single result always fits in the
+  context window and is always something compaction could still protect. This is
   why the loop never re-uses `COMPACT_MARGIN` for that check.
+- **Condensation bounds** live in `coding_agent/compaction.py`:
+  `SHRINK_HEAD_CHARS` / `SHRINK_TAIL_CHARS` (the head and tail a condensation may
+  keep), `SHRINK_MAX_TOKENS` (the ceiling on one condensed result), and
+  `SHRINK_MAX_PASSES` (how many tool results one condensation sweep gives up on --
+  the bound that keeps a compaction from spending unbounded CPU re-measuring a huge
+  payload, see below).
 - **Per-step context display.** After every step the loop shows
   `Step N Context: used / max tokens (pct%)` as the *footer* of the step's
   panel (the box's bottom border; the final answer panel carries it too).
@@ -454,21 +465,36 @@ spent it compacts (compressing older turns) before requesting the next step.
   is printed, and `stream_options` is disabled for every later step) -- the
   loop falls back to counting the whole conversation locally with tiktoken.
   Either way the displayed size is the payload the next request will send.
-- Compaction is scored, not hard-coded. `coding_agent/compaction.py` offers two
-  strategies and picks the one most likely to let the task continue correctly:
+- Compaction is scored, not hard-coded. `coding_agent/compaction.py` offers
+  **four** strategies -- a ladder -- and picks the one most likely to let the task
+  continue correctly, then falls down it until one lands:
 
-  - **`summarize`** — asks the model to write a prose summary of the older
-    turns (highest-success when the proxy supports reasoning, since it preserves
-    the most task intent).
-  - **`trim`** — deterministically drops the oldest turns until the payload
-    actually fits within the budget (the system prompt, the user task, and a
-    replay-valid recent suffix are always kept). Chosen when summarization is
+  - **`summarize`** (score 90) — asks the model to write a prose summary of the
+    older turns (highest-success when the proxy supports reasoning, since it
+    preserves the most task intent).
+  - **`trim`** (score 60) — deterministically drops the oldest turns until the
+    payload actually fits within the budget (the system prompt, the user task, and
+    a replay-valid recent suffix are always kept), and when there is no droppable
+    turn left it **condenses the tool results of the protected suffix** instead of
+    reporting a compaction that did not happen. Chosen when summarization is
     unavailable, *and* used as the fallback whenever `summarize` fails, so
-    compaction never fails just because the proxy lacks a reasoning capability
-    or misbehaves during the summarization call. The scores live in
-    `compaction.py:STRATEGIES` / `score_strategy`.
+    compaction never fails just because the proxy lacks a reasoning capability or
+    misbehaves during the summarization call.
+  - **`shrink_recent_tools`** (score 20) — condenses the oversized tool results
+    *inside* the protected recent suffix, largest first, asking the proxy for a
+    summary of each output and falling back to a deterministic head/tail
+    condensation (the beginning identifies the command, the end carries the error).
+  - **`condense_recent_tools`** (score 10) — the last rung: the same condensation,
+    deterministic only (no proxy round trip), squeezing every result in the
+    protected suffix -- including the newest one, which is what the model is acting
+    on right now -- down to what the budget leaves room for. It scores last because
+    it gives up verbatim output, but it is what makes the ladder *terminate*: it is
+    the only thing that can bring a conversation whose protected suffix alone is
+    over the budget back under it.
 
-  Both strategies protect a **replay-valid suffix**, not "the last message".
+  The scores live in `compaction.py:STRATEGIES` / `score_strategy`.
+
+  All four protect a **replay-valid suffix**, not "the last message".
   Compaction runs at the start of a step, where the conversation always ends
   on the previous step's last tool result — an OpenAI-compatible API rejects a
   `tool` message that does not answer a preceding assistant `tool_calls`
@@ -482,30 +508,65 @@ spent it compacts (compressing older turns) before requesting the next step.
   write, every later resume replayed the same state and hit the same
   rejection — a deterministic crash loop.
 
-  **The strategies agree on what may be dropped.** Both build their output from
+  **The strategies agree on what may be dropped.** They all build their output from
   `compaction.py:_old_turns`, the single definition of the head (system prompt +
   task), the droppable middle, and the replay-valid tail, so no strategy can
   invent its own idea of what the proxy must still see.
 
   **Success is verified in tokens, not messages.** A reported "successful"
-  compaction is provably a real reduction: `compact_conversation` raises
-  unless the strategy dropped at least one message *and* did not grow the
-  payload in tokens (token size per turn is uneven, so a reduced message count
-  alone is no proof of a reduced payload). And the loop re-measures the
-  payload with tiktoken *after* compaction: it proceeds to the next step only
-  when the compacted conversation is actually within `max_context -
-  COMPACT_MARGIN`. Compaction protects the replay-valid recent suffix (and the
-  system prompt + user task), so if that suffix alone (e.g. a very large tool
-  result) exceeds the budget nothing more can be dropped, the conversation
-  cannot be compacted to fit, and the loop stops with a clear message instead
-  of sending a request the proxy would reject.
+  compaction is provably a real reduction: `compact_conversation` raises unless the
+  strategy made the conversation smaller -- in payload tokens, or in message count
+  (which is what a condensing strategy does when the budget is smaller than
+  anything it can give up) -- and never grew it. And the loop re-measures the
+  payload with tiktoken *after* compaction.
+
+  **An over-budget conversation is compacted, not abandoned.** The reported dead end
+  -- *"the protected recent turn(s) are too large to drop, so it cannot be compacted
+  to fit within the proxy's context window"* -- had three causes, and each is now
+  fixed:
+
+  - *The suffix could not be shrunk.* A single oversized tool result inside the
+    protected suffix used to be untouchable, so `trim` dropped every droppable turn
+    and still reported success on a payload that did not fit (`trim` condenses the
+    suffix now -- `compaction.py:_condense_within_budget`), and the condensing
+    rungs exist for the same job when `trim` is not the chosen strategy.
+  - *The summary was judged by its length.* `_MIN_SUMMARY_RATIO` rejected any
+    summary shorter than 5% of the payload it replaced -- so the concise reply a
+    model asked to "keep it concise" always produced was scored as *truncated*, the
+    intent-preserving strategy never ran on a long conversation, and every
+    compaction degraded to a blind trim. A summary is now judged on what the **reply
+    itself** reports (`_looks_truncated`: a `finish_reason` of `length`, an explicit
+    truncation marker, or prose that stops mid-sentence when it was long enough for
+    the proxy to have run out of room) -- never on how short it is. A bare `...` is
+    *not* a truncation marker: ellipses are ordinary prose, and the note a condensed
+    tool result carries starts with one.
+  - *The compaction was unboundedly slow.* Every candidate re-counted the whole
+    payload per message, so a compaction on a long conversation spent minutes of
+    CPU inside a single step (a compaction that looked exactly like a hang). The
+    payload is now measured once per condensation sweep, `SHRINK_MAX_PASSES`
+    (default 8) bounds how many tool results a sweep gives up on, `count_tokens`
+    memoises its results (`tokenizer.py`), and a summarization request is refused
+    when the payload it is asked about is larger than
+    `_SUMMARY_MAX_INPUT_FACTOR` (4) times the completion it may ask back for --
+    a request that cannot plausibly succeed is not worth the round trip, and the
+    deterministic rungs behind it need no proxy.
+
+  When the conversation *still* does not fit -- the system prompt, the task and the
+  replay-valid recent turn(s) are larger than the budget on their own -- the loop
+  says so (`CompactionResult.within_budget` is `False`, and the console prints a
+  warning naming the strategy it used) and **continues on the reduced payload**
+  rather than throwing the run away: a smaller payload is strictly better than the
+  one it had, and a proxy that refuses it answers with an error the loop can report.
+  A *non-positive* budget (the margin larger than the window) is reported as such --
+  "no compaction can make this fit" -- instead of pretending the conversation could
+  not be compacted.
 
   **A failed strategy is a fallback, never a dead run.** `summarize` is the only
   strategy that talks to the proxy, and a local proxy fails in every way a local
   proxy can: a 5xx, a connection reset, a timeout, a rejected parameter, a reply
   with no `choices`, an empty or non-text reply, a reply that looks truncated.
-  None of that may abort the session, because `trim` — which needs no proxy at
-  all — was one step away from saving it:
+  None of that may abort the session, because `trim` and the two condensing rungs
+  need no proxy cooperation to work, and were one step away from saving it:
 
   - `_summarize_with_model` normalises **every** failure to
     `compaction.CompactionError` (a `RuntimeError` subclass, so existing
@@ -528,9 +589,11 @@ spent it compacts (compressing older turns) before requesting the next step.
     failure. The result records them too (`CompactionResult.failures`), and the
     log shows them (`compaction done (trim, ...): ... (after fallback:
     summarize: ...)`).
-  - Every candidate is **verified before it is committed**: it must drop at
-    least one message, must not grow the payload in tokens, must not orphan a
-    `tool` result (`_replay_valid`), and must report a self-consistent result.
+  - Every candidate is **verified before it is committed**: it must make the
+    conversation smaller (in payload tokens, or in message count when the budget is
+    smaller than anything it can give up), must not grow the payload in tokens, must
+    not orphan a `tool` result (`_replay_valid`), and must report a self-consistent
+    result.
     The conversation is only rewritten once one of them passes, so a compaction
     that cannot work leaves the history exactly as it was.
   - `agent.py:_maybe_compact` then catches `Exception` (not only
@@ -626,7 +689,7 @@ coding_agent/
 ├── logger.py        # append-only log.txt logging: everything, uncapped, exceptions + tracebacks
 ├── proxy.py         # discover the proxy's context window / reasoning support & effort / model name
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
-├── compaction.py    # conversation compaction + strategy scoring (compact_conversation, CompactionError)
+├── compaction.py    # conversation compaction: the strategy ladder (summarize / trim / shrink / condense) + scoring (compact_conversation, CompactionError)
 ├── session.py       # session resuming: atomic JSON checkpoints (save_session/load_session/clear_session)
 ├── agent.py         # the hand-rolled tool-calling loop (run_agent) + Rich console output
 └── tools/
