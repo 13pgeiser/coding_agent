@@ -13,8 +13,32 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+Compaction does not work at all... 2 examples:
 
+╰─ Step 285 Context: 181,714 / 196,608 tokens (92.4%) ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+Compaction warning: summary looks truncated
+ Stopped: The conversation still exceeds the compaction budget after compaction (164,031 / 163,840 tokens); the protected recent turn(s) are too large to drop, so it cannot be compacted 
+                                                                        to fit within the proxy's context window.       
+                                                                        
+                                                                        
+                                                                        │ STDERR:                                                                                                                                                                               │
+╰─ Step 341 Context: 185,604 / 196,608 tokens (94.4%) ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+Compaction warning: CompactionError: compaction could not reduce the conversation (summarize: CompactionError: summary looks truncated; trim: CompactionError: compaction orphaned a tool
+result: the kept turns would be rejected by the proxy)
+Stopped: The conversation still exceeds the compaction budget after compaction (163,965 / 163,840 tokens); the protected recent turn(s) are too large to drop, so it cannot be compacted 
+                                                                        to fit within the proxy's context window.          
+
+---
+
+Please fix. Maybe analyse deeply what are the solutions and improve
+the current compaction algorithm which does not work at all.
+
+You may have to put DEFAULT_PROMPT back to None to make
+all the tests pass. Update AGENTS.md if needed and commit when you're
+done.
+
+"""
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
