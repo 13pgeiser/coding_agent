@@ -13,7 +13,22 @@ from . import logger, run_agent
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+In the previous step, you've integrate nuitka to compile a single binary.
+Well done!
+
+Could you have a look to this specific warning during the make release:
+
+Nuitka: Starting Python compilation with:
+Nuitka:   Version '4.4.1' on Python 3.13 (flavor 'Debian Python') commercial grade 'not installed'.
+Nuitka-Plugins:WARNING: anti-bloat: Undesirable import of 'pytest' in 'sniffio._tests.test_sniffio' (at
+Nuitka-Plugins:WARNING: '~/pgeiser/ai/coding_agent/venv/lib/python3.13/site-packages/sniffio/_tests/test_sniffio.py:4') encountered. It may slow down compilation.
+Nuitka-Plugins:WARNING:     Complex topic! More information can be found at https://nuitka.net/info/unwanted-module.html
+
+Please fix. You may have to put DEFAULT_PROMPT back to None to make
+all the tests pass. Update AGENTS.md if needed and commit when you're
+done.
+"""
 
 _PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "

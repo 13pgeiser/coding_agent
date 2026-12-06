@@ -20,7 +20,7 @@
 # packed executable); the pip package below is the same tool, so a machine
 # without a system `patchelf` can still build a release. Nuitka picks it up from
 # PATH, which `make release` arranges.
-nuitka==4.4.1
+nuitka[onefile]==4.4.1
 patchelf==0.19.3.0
 ruff==0.17.6
 ty==1.1.0
