@@ -59,4 +59,4 @@ mrproper:
 	find . -type d -name '__pycache__' -exec rm -rf {} +
 	rm -rf .pytest_cache .coverage htmlcov *.egg-info *.pyc *.pyo
 	rm -f log.txt
-
+	rm -rf .ruff_cache
