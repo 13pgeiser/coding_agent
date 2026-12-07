@@ -166,3 +166,4 @@ mrproper:
 	rm -rf .pytest_cache .coverage htmlcov *.egg-info *.pyc *.pyo
 	rm -f log.txt
 	rm -rf .ruff_cache
+	rm -f handover.md
