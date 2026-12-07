@@ -125,6 +125,27 @@ proxy cost ~10 minutes per step.
   empty submission (immediate empty line / Ctrl-D) exits cleanly with a
   message instead of running an empty task. To run a hardcoded task instead,
   set `DEFAULT_PROMPT` to a non-empty string.
+- **Interactive commands** (`cli.py:parse_command` /
+  `cli.read_interactive_command`). Before the prompt is typed, the first line
+  entered at the `Prompt>` prompt is checked for a command (the header prints
+  them; `prompts.py:COMMAND_HELP`):
+  - `/exit` quits without running anything (exit code 0).
+  - `/compact` runs the agent with a **forced compaction** of the resumed
+    conversation: `run_agent(..., force_compact=True)` makes the loop compact
+    (the same strategy ladder, the same guarantees) before its *second* step --
+    the first step always starts from the bare head / replayed conversation, and
+    compaction needs the first step's turns to compress -- even while the payload
+    still fits the context budget. A forced compaction that fails is a warning,
+    never a dead run.
+  - `/resume` plays `session.json`: it reports what the checkpoint holds
+    (`session.py:checkpoint_state`, the read-only view of the file) and then runs
+    the agent -- `run_agent` already treats an existing checkpoint as the
+    conversation to continue (replaying it and re-entering the saved step), so
+    the command is that behaviour made explicit. With no usable checkpoint it
+    says so and falls through to the normal prompt.
+  A command line is consumed by the command, not folded into the prompt text;
+  anything that is not a command is prompt text. Commands only exist for the
+  interactive prompt (`DEFAULT_PROMPT is None`).
 - **Multi-line input, deliberately dependency-free.** Ctrl-J and Shift-Enter
   are indistinguishable from a plain Enter in line-oriented stdin (Ctrl-J is
   just the LF byte, and most terminals send nothing special for Shift-Enter),

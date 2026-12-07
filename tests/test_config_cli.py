@@ -59,10 +59,11 @@ def _typed_input(monkeypatch, lines):
 
 
 def _stub_run_agent(monkeypatch):
-    captured = {}
+    captured = {"calls": []}
 
-    def fake_run_agent(prompt):
+    def fake_run_agent(prompt, **kwargs):
         captured["prompt"] = prompt
+        captured["calls"].append((prompt, kwargs))
 
     monkeypatch.setattr(cli, "run_agent", fake_run_agent)
     return captured
@@ -71,7 +72,8 @@ def _stub_run_agent(monkeypatch):
 def test_main_builds_prompt_without_proxy(monkeypatch):
     """``main()`` assembles the task prompt without needing a proxy."""
     captured = _stub_run_agent(monkeypatch)
-    _typed_input(monkeypatch, ["Do the thing", ""])
+    # First line: no command; then the prompt lines; empty line submits.
+    _typed_input(monkeypatch, ["", "Do the thing", ""])
     cli.main()
 
     prompt = captured["prompt"]
@@ -83,13 +85,15 @@ def test_main_builds_prompt_without_proxy(monkeypatch):
 def test_main_interactive_multiline_prompt(monkeypatch, capsys):
     """Several typed lines are joined with newlines; an empty line submits."""
     captured = _stub_run_agent(monkeypatch)
-    _typed_input(monkeypatch, ["First line", "Second line", ""])
+    _typed_input(monkeypatch, ["", "First line", "Second line", ""])
     cli.main()
 
     prompt = captured["prompt"]
     assert "First line\nSecond line" in prompt
     assert "Read AGENTS.md if it exists." in prompt
-    assert "Type the prompt" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Type the prompt" in out
+    assert "Commands: /exit" in out
 
 
 def test_main_interactive_eof_without_prompt_exits(monkeypatch, capsys):
@@ -110,7 +114,7 @@ def test_main_interactive_eof_with_prompt(monkeypatch):
     """EOF after typed lines submits them (e.g. piped stdin)."""
     captured = _stub_run_agent(monkeypatch)
 
-    lines = iter(["From a pipe"])
+    lines = iter(["", "From a pipe"])
 
     def piped_input(*a, **k):
         try:
@@ -127,6 +131,66 @@ def test_main_interactive_eof_with_prompt(monkeypatch):
 def test_read_interactive_prompt_strips_whitespace(monkeypatch):
     _typed_input(monkeypatch, ["  hello  ", ""])
     assert cli.read_interactive_prompt() == "hello"
+
+
+def test_parse_command():
+    assert cli.parse_command("/exit") == "/exit"
+    assert cli.parse_command("/compact") == "/compact"
+    assert cli.parse_command(" /RESUME ") == "/resume"
+    assert cli.parse_command("/exit now") == "/exit"
+    assert cli.parse_command("") is None
+    assert cli.parse_command("do the thing") is None
+    assert cli.parse_command("/foo") is None
+
+
+def test_main_exit_command(monkeypatch, capsys):
+    """``/exit`` quits without running the agent."""
+    captured = _stub_run_agent(monkeypatch)
+    _typed_input(monkeypatch, ["/exit"])
+    cli.main()
+
+    assert captured["calls"] == []
+    assert "Exiting." in capsys.readouterr().out
+
+
+def test_main_resume_command_without_checkpoint_asks_for_prompt(monkeypatch):
+    """``/resume`` with no session.json falls through to the prompt."""
+    captured = _stub_run_agent(monkeypatch)
+    monkeypatch.setattr(cli.config, "SESSION_FILE", "no-such-session.json")
+    _typed_input(monkeypatch, ["/resume", "", "typed later"])
+    cli.main()
+
+    assert "typed later" in captured["prompt"]
+
+
+def test_main_resume_command_plays_session_json(monkeypatch, capsys):
+    """``/resume`` runs the agent on the checkpointed conversation."""
+    captured = _stub_run_agent(monkeypatch)
+    monkeypatch.setattr(cli.config, "SESSION_FILE", "session.json")
+    monkeypatch.setattr(
+        cli.session,
+        "checkpoint_state",
+        lambda path, task: ("the old task", 4, 7),
+    )
+    _typed_input(monkeypatch, ["/resume"])
+    cli.main()
+
+    ((prompt, kwargs),) = captured["calls"]
+    assert kwargs["resume"] is True
+    assert "session.json" in capsys.readouterr().out
+    assert prompt == ""
+
+
+def test_main_compact_command_forces_compaction(monkeypatch):
+    """``/compact`` runs the agent with ``force_compact=True``."""
+    captured = _stub_run_agent(monkeypatch)
+    monkeypatch.setattr(cli.config, "SESSION_FILE", "session.json")
+    _typed_input(monkeypatch, ["/compact"])
+    cli.main()
+
+    ((_prompt, kwargs),) = captured["calls"]
+    assert kwargs.get("force_compact") is True
+    assert kwargs["resume"] is True
 
 
 def test_cli_reports_whether_it_runs_from_the_binary(monkeypatch):

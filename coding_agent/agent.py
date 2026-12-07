@@ -301,6 +301,7 @@ def run_agent(
     max_steps: int | None = None,
     session_file: str | None = None,
     resume: bool = True,
+    force_compact: bool = False,
 ) -> None:
     """Drive the agent on ``task``, returning when it stops requesting tools.
 
@@ -326,6 +327,12 @@ def run_agent(
     delivered to the model like any other prompt, but never able to orphan a tool
     result. ``resume=False`` forces a fresh start without reading (or removing)
     the file.
+
+    **``force_compact``.** ``True`` makes the first step of the run compact the
+    conversation *before* it is requested, even when it still fits the token
+    budget -- the ``/compact`` command's job (see ``coding_agent.cli``). The
+    forced compaction runs the same strategy ladder and the same verification as
+    the budget-triggered one, and a failure is a warning, never a dead run.
 
     **Ctrl-C is handled gracefully in the loop.** A ``KeyboardInterrupt``
     mid-run is caught, a clean abort message is logged and printed, and the
@@ -602,8 +609,21 @@ def run_agent(
             # Before requesting the next step, make sure the conversation still
             # fits within the proxy's context budget. Once the budget is spent,
             # compact (compressing the older turns) so the model can keep the
-            # task going without overflowing the context window.
-            _maybe_compact(console, messages, max_context, model=model, budget=budget)
+            # task going without overflowing the context window. ``force`` is
+            # the ``/compact`` command: it compacts on the first step even when
+            # the conversation still fits.
+            _maybe_compact(
+                console,
+                messages,
+                max_context,
+                model=model,
+                budget=budget,
+                # The forced compaction (``/compact``) runs before the *second*
+                # step: the first step always starts from the bare head (the
+                # system prompt + the task, or a replayed conversation), and
+                # compaction needs the first step's turns to compress.
+                force=force_compact and step > start_step,
+            )
 
             # Re-measure the payload in *tokens* after compaction: token size per
             # turn is uneven, so a compaction's reduced message count is no proof
@@ -1388,6 +1408,7 @@ def _maybe_compact(
     *,
     budget: int | None = None,
     supported: bool | None = None,
+    force: bool = False,
 ) -> CompactionResult | None:
     """Compact ``messages`` in place if it has grown past the context budget.
 
@@ -1395,7 +1416,10 @@ def _maybe_compact(
     fits, nothing happens; once it exceeds the budget the loop compacts (choosing
     the highest-success strategy, and falling back to the deterministic one when
     the best one fails) so the next step can run without overflowing the proxy's
-    context window. Returns the :class:`CompactionResult`, or ``None`` when no
+    context window. ``force`` (the ``/compact`` command) compacts *before* the
+    conversation is over budget too -- the ladder and every guarantee below apply
+    unchanged, only the "still within budget, nothing to do" short-circuit is
+    skipped. Returns the :class:`CompactionResult`, or ``None`` when no
     compaction was needed (or could be attempted).
 
     **A failed compaction is never fatal.** ``compact_conversation`` normalises
@@ -1420,13 +1444,19 @@ def _maybe_compact(
     if budget is None:
         budget = max_context - COMPACT_MARGIN
 
-    # Free to run: still within the safety budget.
+    # Free to run: still within the safety budget (and not a forced compaction).
     used = tokens_in_messages(messages)
-    if used <= budget:
+    if used <= budget and not force:
         return None
-    logger.log(
-        f"context budget exceeded ({used:,} tokens > {budget:,} budget); compacting"
-    )
+    if force:
+        logger.log(
+            f"compaction forced by the operator (/compact): compacting "
+            f"{used:,} tokens of conversation (budget {budget:,})"
+        )
+    else:
+        logger.log(
+            f"context budget exceeded ({used:,} tokens > {budget:,} budget); compacting"
+        )
 
     if budget <= 0:
         # The *margin* is larger than the context window (a stubbed discovery in a

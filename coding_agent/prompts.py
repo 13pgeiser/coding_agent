@@ -14,9 +14,17 @@ here so the wording is testable and next to the other prompt text instead of
 buried in the loop. :data:`PROMPT_HEADER` is the same idea for the *interactive
 prompt*: the header ``cli.resolve_prompt`` prints before reading lines from the
 terminal, kept here so all prompt text lives in one module.
+:data:`COMMAND_HELP` documents the interactive commands (``/exit``,
+``/compact``, ``/resume``) the prompt header prints before the operator types.
 """
 
-__all__ = ["HANDOVER_HEADER", "PROMPT_HEADER", "SYSTEM_PROMPT", "handover_prompt"]
+__all__ = [
+    "COMMAND_HELP",
+    "HANDOVER_HEADER",
+    "PROMPT_HEADER",
+    "SYSTEM_PROMPT",
+    "handover_prompt",
+]
 
 # The header printed before reading the prompt interactively (see
 # ``coding_agent.cli.read_interactive_prompt``): it tells the operator the
@@ -24,6 +32,15 @@ __all__ = ["HANDOVER_HEADER", "PROMPT_HEADER", "SYSTEM_PROMPT", "handover_prompt
 PROMPT_HEADER = (
     "Type the prompt (one or more lines); press Enter on an empty line "
     "to submit it, or press Ctrl-D at an empty prompt."
+)
+
+# The commands the interactive prompt understands. They are typed *instead of* a
+# prompt (before the first line, at the ``Prompt>`` prompt -- see
+# ``coding_agent.cli.parse_command``): ``/exit`` quits without running,
+# ``/compact`` forces a compaction of the resumed conversation, and ``/resume``
+# replays ``session.json``.
+COMMAND_HELP = (
+    "Commands: /exit quits, /compact forces compaction, /resume replays session.json."
 )
 
 # The one-line framing the loop puts in front of a handover when it delivers it

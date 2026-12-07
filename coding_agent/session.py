@@ -66,6 +66,7 @@ from .prompts import SYSTEM_PROMPT
 __all__ = [
     "NoSession",
     "ResumeState",
+    "checkpoint_state",
     "clear_session",
     "handover",
     "load_session",
@@ -386,6 +387,59 @@ def task_changed(task: str, saved_task: str | None) -> bool:
     conversation is what the model has to see, whatever was typed at startup.
     """
     return bool(saved_task) and saved_task != task
+
+
+def checkpoint_state(
+    path: str,
+    task: str,
+) -> tuple[str | None, int, int]:
+    """The (saved task, step, saved turn count) a checkpoint holds, or raise.
+
+    The read-only view of ``session.json`` the ``/resume`` command reports
+    before the loop starts: it goes through the same validation as
+    :func:`resume_state` (a corrupt file quarantines like there, an incomplete
+    trailing turn is dropped), but it never starts a run and never substitutes
+    this run's head -- it reports what the *file* holds, so the operator can
+    see what would be replayed. ``step`` is the step the loop re-enters (0-based,
+    like :attr:`ResumeState.step`), ``turns`` the number of saved conversation
+    turns (everything past the checkpoint's own two-message head). Raises
+    :class:`NoSession` when there is nothing to resume from.
+    """
+    state = load_session(path)
+    if state is None:
+        if not os.path.exists(path):
+            raise NoSession(f"{path} does not exist")
+        detail = _quarantine(path, "it could not be read as a session state")
+        raise NoSession(f"{path} is not a usable checkpoint ({detail})")
+    saved_task = state.get("task")
+    saved_task_text = saved_task if isinstance(saved_task, str) else None
+    try:
+        step = _step_of(state.get("step"))
+    except ValueError as e:
+        detail = _quarantine(path, f"an unusable step ({e})")
+        raise NoSession(f"the checkpoint has an unusable step ({detail})") from e
+
+    raw = _message_list(state.get("messages"))
+    if raw is None:
+        detail = _quarantine(path, "an unreadable message list")
+        raise NoSession(f"the checkpoint has no message list ({detail})")
+    try:
+        saved = _messages_of(raw)
+    except ValueError as e:
+        detail = _quarantine(path, f"messages that are not chat messages ({e})")
+        raise NoSession(
+            f"the checkpoint holds messages that are not chat messages ({detail})"
+        ) from e
+    saved = _drop_incomplete_tail(saved)
+    saved = _drop_orphaned_turns(saved)
+    # A head-only checkpoint (or one whose only turns are its own head) holds no
+    # conversation -- the same judgement ``resume_state`` makes.
+    if len(saved) <= 2 and all(m.get("role") in ("system", "user") for m in saved):
+        detail = _quarantine(path, "no saved conversation to resume")
+        raise NoSession(
+            f"the checkpoint holds no conversation to resume from ({detail})"
+        )
+    return saved_task_text, step, max(0, len(saved) - 2)
 
 
 # --------------------------------------------------------------------------- #

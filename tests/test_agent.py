@@ -1103,6 +1103,72 @@ def test_compacts_once_the_budget_is_spent(monkeypatch, capsys, record_history):
     _replay_valid(record_history[-1])
 
 
+def test_forced_compaction_compacts_within_budget(monkeypatch, capsys, tmp_path):
+    """``force_compact`` (the ``/compact`` command) compacts even when the
+    conversation still fits the context budget.
+
+    The loop runs with a tiny stubbed budget (``_STUB_BUDGET``) and a few steps
+    whose tool results spend it: the budget-triggered compaction would only fire
+    before a *later* step, but the *forced* flag makes the second step compact
+    regardless of the budget -- so the third history the loop sends is already
+    the compacted one (the summary replaced an older turn), and the console
+    reports the compaction.
+    """
+    _patch_budget(monkeypatch)
+    # Hermetic against any checkpoint left in the working directory by a real
+    # (or another test's) run: this test drives a *fresh* conversation.
+    monkeypatch.setattr(agent, "SESSION_FILE", str(tmp_path / "session.json"))
+    seen: list[list] = []
+
+    def _fake(*args, **kwargs):
+        messages = next(
+            a for a in (*args, *kwargs.values()) if isinstance(a, list) and a
+        )
+        seen.append(list(messages))
+        return _message(tool_calls=[_tool_call("c1", "run_shell")]), "", None
+
+    monkeypatch.setattr(agent, "MAX_STEPS", 4)
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    monkeypatch.setattr(agent, "execute_tool", lambda name, args: _BIG_TOOL_RESULT)
+    _install_summary(monkeypatch, "The agent ran a shell command and read its output.")
+
+    run_agent("task", force_compact=True)
+
+    out = capsys.readouterr().out
+    assert "compacted (summarize)" in out
+    # The second request carried the compacted conversation: the summary
+    # replaced an older turn, and the history shrank across the run.
+    assert any(
+        m.get("content") == "The agent ran a shell command and read its output."
+        for m in seen[2]
+    )
+    assert _shrank(seen)
+    _replay_valid(seen[2])
+
+
+def test_no_forced_compaction_when_not_requested(monkeypatch):
+    """Without ``force_compact`` a within-budget conversation is left alone."""
+    _patch_budget(monkeypatch)
+    _install_summary(monkeypatch, "should never be asked for")
+    calls: list[int] = []
+
+    def _fake(*args, **kwargs):
+        messages = next(
+            a for a in (*args, *kwargs.values()) if isinstance(a, list) and a
+        )
+        calls.append(len(messages))
+        return _message(tool_calls=[]), "", None
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+
+    run_agent("task")
+
+    # One step, one small history, no compaction (the summary stub was never
+    # consulted -- the run fits the stubbed budget only because the loop stops
+    # before spending it; the point is that no compaction happened).
+    assert len(calls) == 1
+
+
 def test_summarize_proxy_failure_falls_back_to_trim(
     monkeypatch, capsys, record_history
 ):
