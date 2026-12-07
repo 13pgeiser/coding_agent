@@ -10,15 +10,11 @@ import os
 import sys
 
 from . import logger, run_agent
+from .prompts import PROMPT_HEADER
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
 DEFAULT_PROMPT = None
-
-_PROMPT_HEADER = (
-    "Type the prompt (one or more lines); press Enter on an empty line "
-    "to submit it, or press Ctrl-D at an empty prompt."
-)
 
 
 def read_interactive_prompt() -> str:
@@ -32,7 +28,7 @@ def read_interactive_prompt() -> str:
     Shift-Enter from Enter anyway, so a terminal-aware readline library
     (e.g. prompt_toolkit) buys nothing here.
     """
-    print(_PROMPT_HEADER)
+    print(PROMPT_HEADER)
     lines: list[str] = []
     while True:
         try:
@@ -50,10 +46,17 @@ def read_interactive_prompt() -> str:
 
 
 def resolve_prompt() -> str:
-    """Return the task prompt: the hardcoded default, or interactive input."""
-    if DEFAULT_PROMPT is None:
-        return read_interactive_prompt()
-    return DEFAULT_PROMPT
+    """Return the full task prompt for this run.
+
+    The prompt itself is either the interactive input (the ``DEFAULT_PROMPT
+    is None`` case) or the hardcoded default; the run context (the working
+    directory and the AGENTS.md pointer) is then appended in *both* cases,
+    so the model sees the same framing however the prompt was entered.
+    """
+    prompt = read_interactive_prompt() if DEFAULT_PROMPT is None else DEFAULT_PROMPT
+    prompt += f"\nThe working directory is {os.getcwd()}\n"
+    prompt += "\nRead AGENTS.md if it exists."
+    return prompt
 
 
 def is_binary() -> bool:
@@ -94,8 +97,6 @@ def main() -> None:
     logger.log(f"session starting (cwd={os.getcwd()})")
 
     prompt = resolve_prompt()
-    prompt += f"\nThe working directory is {os.getcwd()}\n"
-    prompt += "\nRead AGENTS.md if it exists."
     logger.log(f"Prompt:\n{prompt}")
 
     try:

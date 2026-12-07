@@ -11,10 +11,20 @@ re-exports it, so ``from coding_agent.agent import SYSTEM_PROMPT`` keeps working
 when it runs low on steps (see ``config.py:STEP_WARN_FRACTION``): it builds the
 user turn that carries the previous run's notes to the next one, and it lives
 here so the wording is testable and next to the other prompt text instead of
-buried in the loop.
+buried in the loop. :data:`PROMPT_HEADER` is the same idea for the *interactive
+prompt*: the header ``cli.resolve_prompt`` prints before reading lines from the
+terminal, kept here so all prompt text lives in one module.
 """
 
-__all__ = ["HANDOVER_HEADER", "SYSTEM_PROMPT", "handover_prompt"]
+__all__ = ["HANDOVER_HEADER", "PROMPT_HEADER", "SYSTEM_PROMPT", "handover_prompt"]
+
+# The header printed before reading the prompt interactively (see
+# ``coding_agent.cli.read_interactive_prompt``): it tells the operator the
+# "empty line submits" protocol before they type anything.
+PROMPT_HEADER = (
+    "Type the prompt (one or more lines); press Enter on an empty line "
+    "to submit it, or press Ctrl-D at an empty prompt."
+)
 
 # The one-line framing the loop puts in front of a handover when it delivers it
 # to the model: a bare pile of notes would read like a fresh instruction, and
