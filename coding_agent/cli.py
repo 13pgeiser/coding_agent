@@ -17,7 +17,25 @@ from .prompts import COMMAND_HELP, PROMPT_HEADER
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+Typing just one line in the interactive prompt leads to:
+> No prompt provided; exiting.
+
+The bug has been introduced in your last changes. Please fix.
+You will have to put DEFAULT_PROMPT back to None to pass the tests.
+
+Here is an run to illustrate the problem:
+phoenix@ai350:~/pgeiser/ai/coding_agent$ make run
+./venv/bin/python main.py
+Type the prompt (one or more lines); press Enter on an empty line to submit it, or press Ctrl-D at an empty prompt.
+Commands: /exit quits, /compact forces compaction, /resume replays session.json.
+Prompt> test
+Prompt> 
+No prompt provided; exiting.
+make: *** [Makefile:37: run] Error 1
+phoenix@ai350:~/pgeiser/ai/coding_agent$
+
+"""
 
 
 def parse_command(line: str) -> str | None:
