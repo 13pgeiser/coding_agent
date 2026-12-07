@@ -209,7 +209,14 @@ model's *reasoning* never blur together:
   conventions -- OpenAI o-series expose ``delta.reasoning`` while llama.cpp-style
   proxies (this repo's local proxy) surface each fragment under
   ``delta.model_extra["reasoning_content"]`` -- so live reasoning displays
-  either way. On a non-terminal stdout (pipes, captures, tests) `rich` degrades
+  either way. The panel **scrolls instead of freezing**: once the reasoning
+  outgrows the console it keeps the **tail** visible (the newest lines, like
+  ``tail -f``) rather than showing a frozen head -- `rich`'s own `Live`
+  cropping would truncate it, so the renderable in
+  `thinking_panel.py:ScrollingPanel` clips itself to the console height and the
+  `Live` display runs with `vertical_overflow="crop"`. A console too small to
+  fit a border, a title and one body line (and a non-terminal stdout, which
+  hands no console at all) gets the plain, non-scrolling panel. On a non-terminal stdout (pipes, captures, tests) `rich` degrades
   gracefully: no in-place redrawing happens and the completed panel is simply
   printed once the stream ends.
 - **Per-step wait spinner.** While a step waits on the proxy -- before any
@@ -890,6 +897,7 @@ coding_agent/
 ├── tokenizer.py     # precise token counting (tiktoken: count_tokens, tokens_in_messages)
 ├── compaction.py    # conversation compaction: the strategy ladder (summarize / trim / shrink / condense) + scoring (compact_conversation, CompactionError)
 ├── session.py       # session resuming: atomic JSON checkpoints (save_session/load_session) + the validated replay (resume_state/replay_messages/NoSession)
+├── thinking_panel.py # the live `Thinking` panel renderable: scrolls (keeps the tail visible) once the reasoning outgrows the console
 ├── agent.py         # the hand-rolled tool-calling loop (run_agent) + the step budget (StepBudget: the warning, the handover) + Rich console output
 └── tools/
     ├── __init__.py  # re-exports TOOLS / execute_tool / TOOL_FUNCTIONS

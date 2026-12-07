@@ -76,6 +76,7 @@ from .config import (
     client,
 )
 from .prompts import SYSTEM_PROMPT, handover_prompt
+from .thinking_panel import thinking_panel
 from .tokenizer import tokens_in_messages
 from .tools import TOOLS, execute_tool
 
@@ -1622,20 +1623,6 @@ class _StepSpinner:
         return text
 
 
-def _thinking_panel(reasoning: str) -> Panel:
-    """The blue-bordered ``Thinking`` panel wrapping the streamed reasoning.
-
-    Rendered as its own titled panel (never inline) so the model's thoughts
-    stay visually distinct from any tool-output panel that follows.
-    """
-    return Panel(
-        reasoning,
-        title="[b]Thinking[/b]",
-        title_align="left",
-        style="bold blue",
-    )
-
-
 def _run_completion(
     console: Console,
     messages: list[ChatCompletionMessageParam],
@@ -1828,10 +1815,21 @@ def _run_completion(
                     # start the Live display on the first fragment, then
                     # update (and refresh) it on every later one so the panel
                     # grows in place instead of appearing only when the step
-                    # has finished.
-                    panel = _thinking_panel("".join(reasoning_parts))
+                    # has finished. Once it outgrows the console it scrolls
+                    # (the tail stays visible) instead of freezing.
+                    panel = thinking_panel("".join(reasoning_parts), console)
                     if live is None:
-                        live = Live(panel, console=console, auto_refresh=False)
+                        # ``vertical_overflow="crop"``: the renderable
+                        # (``thinking_panel``) clips itself to the console
+                        # height and keeps the tail visible, so the panel
+                        # scrolls while the reasoning grows; Live's own
+                        # cropping must not truncate it first.
+                        live = Live(
+                            panel,
+                            console=console,
+                            auto_refresh=False,
+                            vertical_overflow="crop",
+                        )
                         live.start()
                     else:
                         live.update(panel, refresh=True)
