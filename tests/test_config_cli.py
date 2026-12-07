@@ -11,6 +11,19 @@ import coding_agent
 from coding_agent import cli, config
 
 
+@pytest.fixture(autouse=True)
+def clean_argv(monkeypatch):
+    """Run every test as if the agent was started with no arguments.
+
+    ``cli.main()`` parses ``sys.argv[1:]`` when called without an explicit
+    ``argv`` (the real command line); under pytest that would be the test
+    runner's own arguments (``pytest tests/... -q``), which the agent's parser
+    rejects. Pin it to empty so ``main()`` behaves as it does for a real
+    start with no ``--prompt``.
+    """
+    monkeypatch.setattr("sys.argv", ["main.py"])
+
+
 def test_api_key_is_set():
     assert config.API_KEY.strip()
 
@@ -191,6 +204,115 @@ def test_main_compact_command_forces_compaction(monkeypatch):
     ((_prompt, kwargs),) = captured["calls"]
     assert kwargs.get("force_compact") is True
     assert kwargs["resume"] is True
+
+
+def test_parse_args_prompt():
+    """``--prompt=...`` (and ``--prompt ...``) pass the task directly."""
+    assert cli.parse_args(["--prompt=do it"]).prompt == "do it"
+    assert cli.parse_args(["--prompt", "do it"]).prompt == "do it"
+    assert cli.parse_args([]).prompt is None
+
+
+def test_main_prompt_argument_runs_once_and_exits(monkeypatch, capsys):
+    """``--prompt`` runs the agent on it and exits: no follow-up loop."""
+    captured = _stub_run_agent(monkeypatch)
+    # No stdin lines are provided at all: with ``--prompt`` nothing may be read.
+    cli.main(["--prompt=do it"])
+
+    prompt = captured["prompt"]
+    assert prompt.startswith("do it")
+    assert "The working directory is" in prompt
+    assert "Read AGENTS.md if it exists." in prompt
+    # Exactly one run, no follow-up question asked.
+    assert len(captured["calls"]) == 1
+    assert "Follow-up>" not in capsys.readouterr().out
+
+
+def test_main_prompt_argument_empty_prompt_exits(monkeypatch):
+    """``--prompt=""`` is an empty task: a clean exit, like an empty prompt."""
+    captured = _stub_run_agent(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda *a, **k: "")
+    with pytest.raises(SystemExit):
+        cli.main(["--prompt="])
+    assert captured["calls"] == []
+
+
+def _stub_answer_run_agent(monkeypatch):
+    """Stub ``run_agent`` so it marks the run answered (``followups`` slot)."""
+    captured = {"calls": []}
+
+    def fake_run_agent(prompt, **kwargs):
+        captured["calls"].append((prompt, kwargs))
+        if kwargs.get("followups") is not None:
+            kwargs["followups"].append("")
+
+    monkeypatch.setattr(cli, "run_agent", fake_run_agent)
+    return captured
+
+
+def test_main_interactive_asks_for_followup(monkeypatch, capsys):
+    """After an answer, a typed follow-up runs on top of the conversation."""
+    captured = _stub_answer_run_agent(monkeypatch)
+    _typed_input(monkeypatch, ["", "first prompt", "", "refine it", ""])
+    cli.main()
+
+    prompts = [prompt for prompt, _ in captured["calls"]]
+    assert prompts[0].startswith("first prompt")
+    # The follow-up is a second run, started from the answered conversation.
+    assert prompts[1] == "refine it"
+    assert "refine the request" in capsys.readouterr().out
+
+
+def test_main_interactive_empty_followup_exits(monkeypatch, capsys):
+    """An empty follow-up line (Enter / Ctrl-D) ends the session."""
+    captured = _stub_answer_run_agent(monkeypatch)
+    _typed_input(monkeypatch, ["", "first prompt", "", ""])
+    cli.main()
+
+    # One run only: the empty follow-up ends the loop.
+    assert len(captured["calls"]) == 1
+    assert "Exiting." in capsys.readouterr().out
+
+
+def test_read_followup_prompt_eof_ends_session(monkeypatch):
+    """Ctrl-D at the follow-up prompt is a clean end, not a crash."""
+
+    def eof_input(*a, **k):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof_input)
+    assert cli.read_followup_prompt("do it") is None
+
+
+def test_read_followup_prompt_commands(monkeypatch):
+    """A command at the follow-up prompt is honoured like at startup."""
+    _typed_input(monkeypatch, ["/exit", "/compact", "text"])
+    assert cli.read_followup_prompt("p") is None  # /exit
+    assert cli.read_followup_prompt("p") == "/compact"
+    assert cli.read_followup_prompt("p") == "text"
+
+
+def test_main_interactive_removes_kept_checkpoint_on_exit(monkeypatch, tmp_path):
+    """Ending the session removes the checkpoint an answered run kept.
+
+    A finished run with a follow-up slot keeps its checkpoint (the follow-up
+    replays it); when the user ends the session with no follow-up, that
+    checkpoint is no longer a resume point and is removed, so the next start
+    begins fresh.
+    """
+    import os
+
+    session_file = str(tmp_path / "session.json")
+    captured = _stub_answer_run_agent(monkeypatch)
+    monkeypatch.setattr(cli.config, "SESSION_FILE", session_file)
+    # Leave a checkpoint behind, as an answered (kept) run would.
+    with open(session_file, "w", encoding="utf-8") as handle:
+        handle.write("{}")
+    _typed_input(monkeypatch, ["", "first prompt", "", ""])
+    cli.main()
+
+    assert len(captured["calls"]) == 1
+    assert not os.path.exists(session_file)
 
 
 def test_cli_reports_whether_it_runs_from_the_binary(monkeypatch):

@@ -302,11 +302,26 @@ def run_agent(
     session_file: str | None = None,
     resume: bool = True,
     force_compact: bool = False,
+    followups: list | None = None,
 ) -> None:
     """Drive the agent on ``task``, returning when it stops requesting tools.
 
     ``max_steps`` defaults to ``config.py:MAX_STEPS`` (500). ``session_file``
     defaults to ``config.py:SESSION_FILE``.
+
+    **Follow-up prompts (``followups``).** The interactive mode asks the user
+    for a follow-up after each answer (see ``coding_agent.cli``); every follow-up
+    is appended to ``followups`` (a list owned by the caller) as a plain string.
+    A follow-up is only ever recorded -- it never changes this run: the run is
+    over when the answer is printed, and the caller starts the *next* run with
+    the follow-up as its task. The parameter also exists so the caller can tell
+    whether the run was started interactively at all (``followups is not None``),
+    which is how the cli decides to ask again instead of exiting.
+
+    A run with a follow-up slot does **not** remove its checkpoint on a clean
+    finish: the answered conversation is what the next run has to replay, or the
+    follow-up would reach the model without the context it refines (a finished
+    run only removes the file when no follow-up can come -- ``followups is None``).
 
     **Session resuming.** After every assistant turn and every tool result the
     conversation state (task, current step, full message history) is
@@ -796,8 +811,18 @@ def run_agent(
                         max_context,
                     )
                     continue
-                session.clear_session(session_file)
-                logger.log(f"session finished; removed {session_file}")
+                # A follow-up slot exists (interactive run): the checkpoint is
+                # *kept* -- the next run replays this answered conversation, so
+                # the follow-up reaches the model with the context it refines.
+                if followups is not None:
+                    followups.append("")
+                    logger.log(
+                        f"session finished; checkpoint {session_file} kept for "
+                        "a follow-up prompt"
+                    )
+                else:
+                    session.clear_session(session_file)
+                    logger.log(f"session finished; removed {session_file}")
                 console.print()
                 console.print(
                     Panel(
@@ -817,8 +842,20 @@ def run_agent(
                 if (message.get("content") or "").strip():
                     # A normal turn has content; that is the answer.
                     logger.log(f"step {step + 1} final answer:\n{message['content']}")
-                    session.clear_session(session_file)
-                    logger.log(f"session finished; removed {session_file}")
+                    # A follow-up slot exists (the run is an interactive one):
+                    # mark this answer as complete so the cli can ask for a
+                    # follow-up prompt instead of exiting (see the docstring),
+                    # and *keep* the checkpoint -- the follow-up run replays this
+                    # answered conversation, so the model still sees what it did.
+                    if followups is not None:
+                        followups.append("")
+                        logger.log(
+                            f"session finished; checkpoint {session_file} kept "
+                            "for a follow-up prompt"
+                        )
+                    else:
+                        session.clear_session(session_file)
+                        logger.log(f"session finished; removed {session_file}")
                     # The step's reasoning, if any, was already shown live in
                     # its own Thinking panel while it streamed in (see
                     # ``_run_completion``); the answer panel goes above it.
@@ -854,8 +891,17 @@ def run_agent(
                     f"step {step + 1}: {empty_turns} consecutive empty turns; "
                     "falling back to the reasoning produced so far as the answer"
                 )
-                session.clear_session(session_file)
-                logger.log(f"session finished; removed {session_file}")
+                # As above: a follow-up slot keeps the checkpoint so the next
+                # run can replay this answered conversation.
+                if followups is not None:
+                    followups.append("")
+                    logger.log(
+                        f"session finished; checkpoint {session_file} kept for "
+                        "a follow-up prompt"
+                    )
+                else:
+                    session.clear_session(session_file)
+                    logger.log(f"session finished; removed {session_file}")
                 console.print()
                 console.print(
                     Panel(

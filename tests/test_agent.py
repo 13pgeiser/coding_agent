@@ -71,6 +71,40 @@ def test_system_prompt_nonempty():
     assert SYSTEM_PROMPT.strip()
 
 
+@pytest.fixture
+def session_path(monkeypatch, tmp_path):
+    """The checkpoint path the autouse fixture points the run at."""
+    return str(tmp_path / "session.json")
+
+
+def test_finished_run_keeps_checkpoint_with_followups(session_path, monkeypatch):
+    """A finished run with a ``followups`` slot keeps its checkpoint.
+
+    The interactive follow-up loop replays the answered conversation, so the
+    checkpoint must survive the run that produced the answer (see
+    ``cli.py:_run_interactively``); the answer is still reported and the run
+    still ends.
+    """
+    import os
+
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
+
+    followups: list = []
+    run_agent("task", followups=followups)
+    assert followups == [""]
+    assert os.path.exists(session_path)
+
+
+def test_finished_run_removes_checkpoint_without_followups(session_path, monkeypatch):
+    """A one-shot run (no ``followups``) still removes its checkpoint."""
+    import os
+
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
+
+    run_agent("task")
+    assert not os.path.exists(session_path)
+
+
 def test_reports_discovered_context_window(capsys, monkeypatch):
     """``run_agent`` reports the proxy's discovered context window once."""
     _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])

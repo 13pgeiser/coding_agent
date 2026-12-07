@@ -9,11 +9,16 @@ of the resumed conversation) and ``/resume`` (play ``session.json``), see
 :func:`parse_command` and :func:`read_interactive_command`.
 """
 
+import argparse
 import os
 import sys
 
 from . import config, logger, run_agent, session
 from .prompts import COMMAND_HELP, PROMPT_HEADER
+
+# Commands understood *at a follow-up prompt* too: ``/exit`` quits, ``/compact``
+# and ``/resume`` run the agent the way the startup commands do.
+_FOLLOWUP_COMMANDS = ("/exit", "/compact", "/resume")
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
@@ -42,6 +47,34 @@ def parse_command(line: str) -> str | None:
     if word in ("/exit", "/compact", "/resume"):
         return word
     return None
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line, so far only the optional ``--prompt``.
+
+    ``--prompt="..."`` (also ``--prompt ...``) passes the task directly: the
+    agent runs on it and exits when it has answered -- no interactive prompt at
+    startup and no follow-up loop. Without it the prompt is read interactively
+    (see :func:`resolve_prompt`), and after each answer the user is asked for a
+    follow-up prompt to refine the previous request (see :func:`main`).
+    """
+    parser = argparse.ArgumentParser(
+        prog="coding-agent",
+        description=(
+            "Local LLM-driven coding agent. Without --prompt the prompt is read "
+            "interactively; after each answer a follow-up prompt can refine the "
+            "previous request (empty line or Ctrl-D ends the session)."
+        ),
+    )
+    parser.add_argument(
+        "--prompt",
+        default=None,
+        help=(
+            "the task prompt, passed directly; the agent runs on it and exits "
+            "when it has answered (no interactive prompt, no follow-up loop)"
+        ),
+    )
+    return parser.parse_args(argv)
 
 
 def read_interactive_command() -> tuple[str | None, str]:
@@ -171,14 +204,18 @@ def _resume_possible(session_file: str) -> bool:
     return True
 
 
-def _run(command: str, prompt: str | None = None) -> None:
+def _run(
+    command: str, prompt: str | None = None, *, followups: list | None = None
+) -> None:
     """Run the agent for ``command`` (``/compact`` or ``/resume``).
 
     ``prompt`` is the task to run on when there is no conversation to resume
     from (both commands work on a checkpointed conversation; ``/resume`` without
     one says so and the caller asks for a prompt, and ``/compact`` falls back to
     the freshly typed prompt so the forced compaction has a conversation to act
-    on).
+    on). ``followups`` is the interactive run's follow-up list (see
+    :func:`main`); it is passed through to ``run_agent`` so the follow-up prompt
+    still works after a command run.
     """
     session_file = config.SESSION_FILE
     if command == "/resume":
@@ -187,21 +224,148 @@ def _run(command: str, prompt: str | None = None) -> None:
         # saved step); the command exists so that behaviour can be *asked for*
         # explicitly, so report what the file holds before the run.
         _report_resume(session_file)
-        run_agent(prompt or "", session_file=session_file, resume=True)
+        run_agent(
+            prompt or "",
+            session_file=session_file,
+            resume=True,
+            followups=followups,
+        )
         return
     # ``/compact``: the agent runs with a forced compaction of its first step.
     # The conversation is whatever the checkpoint (or a prompt typed after this
     # command) holds -- ``run_agent`` replays the session file as usual.
-    run_agent(prompt or "", session_file=session_file, resume=True, force_compact=True)
+    run_agent(
+        prompt or "",
+        session_file=session_file,
+        resume=True,
+        force_compact=True,
+        followups=followups,
+    )
 
 
-def main() -> None:
+def read_followup_prompt(previous: str) -> str | None:
+    """Ask for a follow-up prompt after an answer; ``None`` ends the session.
+
+    The interactive mode's refinement loop (see :func:`main`): after the model
+    has answered, the user can ask for something on top of it -- a follow-up
+    run continues the conversation (``run_agent`` replays the session file /
+    appends the new task as a user turn, so the model still sees what it just
+    did). A line that is not a command is follow-up text; an **empty line** (or
+    Ctrl-D) means "no follow-up" and ends the session, exactly like the empty
+    line that submits the first prompt does for :func:`read_interactive_prompt`.
+    The commands understood here are ``/exit`` (quit) and -- as at startup --
+    ``/compact`` / ``/resume`` (run the agent on the checkpoint, which by now
+    holds the conversation that was just answered).
+    """
+    print()
+    print(f"[dim]Previous prompt: {previous!r}[/dim]")
+    print(
+        "Type a follow-up prompt to refine the request, or press Enter / "
+        "Ctrl-D to exit."
+    )
+    print(
+        "Commands: "
+        + ", ".join(_FOLLOWUP_COMMANDS)
+        + " (a command replaces the follow-up run)."
+    )
+    try:
+        line = input("Follow-up> ")
+    except EOFError:
+        return None
+    command = parse_command(line)
+    if command in ("/compact", "/resume"):
+        return command
+    if command == "/exit":
+        return None
+    if not line.strip():
+        return None
+    return line.strip()
+
+
+def _run_interactively(initial_prompt: str) -> None:
+    """Run the agent interactively: answer, ask for a follow-up, repeat.
+
+    The interactive startup's loop (see :func:`main`): the first run works on
+    ``initial_prompt``; after each answer the user is asked for a follow-up
+    prompt (see :func:`read_followup_prompt`) to refine the previous request.
+    Every run in the loop is started with a ``followups`` slot, so a finished
+    run *keeps* its checkpoint: the next run replays the answered conversation
+    and the follow-up reaches the model as a user turn on top of what it just
+    did. An empty follow-up (Enter / Ctrl-D), ``/exit``, or a run that did not
+    reach an answer (step cap, crash, Ctrl-C) ends the session; when the user
+    ends it the checkpoint left behind is removed, so the next start begins
+    fresh.
+    """
+    prompt = initial_prompt
+    answered = False
+    try:
+        while True:
+            followups: list = []
+            logger.log(f"Prompt:\n{prompt}")
+            run_agent(prompt, followups=followups)
+            if not followups:
+                # The run did not reach an answer (it stopped on the step cap,
+                # a crash, or an abort): there is nothing to refine, so the
+                # session ends -- the checkpoint (if any) is there for the next
+                # start to resume from.
+                return
+            answered = True
+            followup = read_followup_prompt(prompt)
+            if followup is None:
+                logger.log("session ended by the user (no follow-up)")
+                print("Exiting.")
+                return
+            if followup in ("/compact", "/resume"):
+                logger.log(f"command: {followup}")
+                _run(followup, followups=followups)
+                return
+            logger.log(f"follow-up prompt:\n{followup}")
+            prompt = followup
+    finally:
+        # The session is over and no follow-up is coming: a checkpoint kept by
+        # an answered run is no longer a resume point, so it is removed and the
+        # next start begins fresh -- exactly as a one-shot run does. A run that
+        # crashed or was interrupted never marks ``answered``, so its checkpoint
+        # is left alone (that is what the next start resumes from).
+        if answered and os.path.exists(config.SESSION_FILE):
+            session.clear_session(config.SESSION_FILE)
+            logger.log(f"session finished; removed {config.SESSION_FILE}")
+
+
+def main(argv: list[str] | None = None) -> None:
     # Make sure any exception that escapes the whole run (a crash the loop
     # cannot catch) is appended to the log with its full traceback before the
     # interpreter exits.
     logger.install_excepthook()
     logger.setup_logging()
     logger.log(f"session starting (cwd={os.getcwd()})")
+
+    # ``argv=None`` means "read the real command line" (``sys.argv[1:]``); an
+    # explicit list is the caller's (a test's) own. Without this, a bare
+    # ``main()`` would parse whatever the test runner passed as its arguments.
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.prompt is not None:
+        # ``--prompt`` was passed: run on it verbatim and exit when the answer
+        # is in -- the pre-argument behaviour, no interactive prompt and no
+        # follow-up loop. ``DEFAULT_PROMPT`` still wins when it is set (the
+        # hardcoded task is the stronger statement of intent).
+        logger.log("prompt passed via --prompt")
+        prompt = (DEFAULT_PROMPT if DEFAULT_PROMPT is not None else args.prompt).strip()
+        if not prompt:
+            # ``--prompt=""`` is an empty task: refuse to run it, exactly as an
+            # empty interactive submission does.
+            print("No prompt provided; exiting.", file=sys.stderr)
+            raise SystemExit(1)
+        prompt += f"\nThe working directory is {os.getcwd()}\n"
+        prompt += "\nRead AGENTS.md if it exists."
+        logger.log(f"Prompt:\n{prompt}")
+        try:
+            run_agent(prompt)
+        except KeyboardInterrupt:
+            logger.log("session aborted by the user (KeyboardInterrupt)")
+            raise
+        logger.log("session finished")
+        return
 
     prompt: str | None = None
     first_line = ""
@@ -228,11 +392,23 @@ def main() -> None:
 
     logger.log(f"Prompt:\n{prompt}")
 
-    try:
-        run_agent(prompt)
-    except KeyboardInterrupt:
-        logger.log("session aborted by the user (KeyboardInterrupt)")
-        raise
+    if DEFAULT_PROMPT is None:
+        # No prompt was passed on the command line: the session is interactive,
+        # so after the answer the user is asked for a follow-up prompt to
+        # refine the previous request (see :func:`_run_interactively`).
+        try:
+            _run_interactively(prompt)
+        except KeyboardInterrupt:
+            logger.log("session aborted by the user (KeyboardInterrupt)")
+            raise
+    else:
+        # A hardcoded task is a one-shot run: it exits when the answer is in,
+        # exactly as before the follow-up loop existed.
+        try:
+            run_agent(prompt)
+        except KeyboardInterrupt:
+            logger.log("session aborted by the user (KeyboardInterrupt)")
+            raise
     logger.log("session finished")
 
 

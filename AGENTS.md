@@ -114,9 +114,14 @@ proxy cost ~10 minutes per step.
 
 ## Task / behavior
 
-- The task comes from `coding_agent/cli.py:DEFAULT_PROMPT` (run via `main.py`,
-  `make run`, or `python -m coding_agent`); there is no CLI argument.
-  `DEFAULT_PROMPT` is **`None`** (the default), which means the prompt is
+- The task comes either from a command-line argument or, when none is passed,
+  from `coding_agent/cli.py:DEFAULT_PROMPT` (run via `main.py`,
+  `make run`, or `python -m coding_agent`).
+  `--prompt="..."` (also `--prompt ...`) passes the task directly: the agent
+  runs on it and **exits when it has answered** -- no interactive prompt at
+  startup and no follow-up loop (the behaviour before the flag existed). An
+  empty value (`--prompt=`) is an empty task: a clean exit, like an empty
+  interactive submission. Without the flag the prompt is
   **entered interactively** at startup: `cli.py:read_interactive_prompt` prints
   a header and reads lines one at a time (`input()`) until the user presses
   Enter on an **empty line** or stdin reaches **EOF** (Ctrl-D, or piped input
@@ -125,6 +130,20 @@ proxy cost ~10 minutes per step.
   empty submission (immediate empty line / Ctrl-D) exits cleanly with a
   message instead of running an empty task. To run a hardcoded task instead,
   set `DEFAULT_PROMPT` to a non-empty string.
+- **Follow-up prompts (interactive mode only).** When the prompt was entered
+  interactively (no `--prompt` argument and no `DEFAULT_PROMPT`), the session
+  does not end with the first answer: `cli.py:_run_interactively` asks for a
+  **follow-up prompt** (`cli.py:read_followup_prompt`, at a `Follow-up>`
+  prompt) so the user can refine the previous request. Every run of the loop is
+  started with a `followups` slot, so a finished run **keeps** its checkpoint:
+  the follow-up run replays the answered conversation and reaches the model as
+  a user turn on top of what it just did. An **empty line** (Enter / Ctrl-D)
+  ends the session -- and the kept checkpoint is then removed, so the next
+  start begins fresh -- and `/exit`, `/compact` and `/resume` work there too
+  (the latter two run the agent on the checkpoint, which by now holds the
+  answered conversation). A run that does not reach an answer (step cap, crash,
+  Ctrl-C) ends the session without asking -- there is nothing to refine -- and
+  its checkpoint is left for the next start to resume from.
 - **Interactive commands** (`cli.py:parse_command` /
   `cli.read_interactive_command`). Before the prompt is typed, the first line
   entered at the `Prompt>` prompt is checked for a command (the header prints
@@ -368,14 +387,22 @@ be picked up where it stopped, instead of restarting from scratch:
   broken checkpoint can never keep the agent from starting.
 - **Cleanup.** A run that ends (final answer, the empty-turn reasoning
   fallback, or max steps) *removes* the file,
-  so the next run starts fresh. A crash leaves it in place, and a graceful
+  so the next run starts fresh -- **unless it was started with a `followups`
+  slot** (the interactive follow-up loop): such a run *keeps* its checkpoint on
+  a finished answer, so the follow-up replays the answered conversation; the
+  cli removes that checkpoint when the user ends the session (see *Follow-up
+  prompts* above). A crash leaves it in place, and a graceful
   Ctrl-C abort (see above) re-writes it for the exact abort point before
   leaving it in place too -- either way that is precisely what makes the next
   start a resume.
 - The session file path is parameterisable: `run_agent(task, max_steps=None,
-  session_file=None, resume=True)` defaults `session_file` to
+  session_file=None, resume=True, force_compact=False, followups=None)`
+  defaults `session_file` to
   `config.py:SESSION_FILE` (tests point it at a per-test temp file);
-  `resume=False` forces a fresh start and never reads the file.
+  `resume=False` forces a fresh start and never reads the file. `followups` is
+  the interactive mode's follow-up list (see *Follow-up prompts* above): every
+  completed answer appends a marker to it, which is how `cli.py` knows the run
+  reached an answer and can ask for a follow-up.
 - **A run that ran out of steps keeps its checkpoint** (see *Step budget /
   handover*): a run that reaches `MAX_STEPS` no longer deletes `session.json`, it
   writes `handover.md` next to it and leaves both in place, so the next start
@@ -850,8 +877,8 @@ loop stops sending an effort for every remaining step.
 ## Structure
 
 The Python code lives in the `coding_agent` package; `main.py` is just a thin
-entry point that runs the agent on the task from `DEFAULT_PROMPT`
-(interactively typed when it is `None`).
+entry point that runs the agent on the task from `DEFAULT_PROMPT` or the
+`--prompt` argument (typed interactively when neither is given).
 
 ```
 coding_agent/
