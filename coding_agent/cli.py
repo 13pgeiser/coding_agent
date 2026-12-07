@@ -17,25 +17,7 @@ from .prompts import COMMAND_HELP, PROMPT_HEADER
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-Typing just one line in the interactive prompt leads to:
-> No prompt provided; exiting.
-
-The bug has been introduced in your last changes. Please fix.
-You will have to put DEFAULT_PROMPT back to None to pass the tests.
-
-Here is an run to illustrate the problem:
-phoenix@ai350:~/pgeiser/ai/coding_agent$ make run
-./venv/bin/python main.py
-Type the prompt (one or more lines); press Enter on an empty line to submit it, or press Ctrl-D at an empty prompt.
-Commands: /exit quits, /compact forces compaction, /resume replays session.json.
-Prompt> test
-Prompt> 
-No prompt provided; exiting.
-make: *** [Makefile:37: run] Error 1
-phoenix@ai350:~/pgeiser/ai/coding_agent$
-
-"""
+DEFAULT_PROMPT = None
 
 
 def parse_command(line: str) -> str | None:
@@ -62,25 +44,27 @@ def parse_command(line: str) -> str | None:
     return None
 
 
-def read_interactive_command() -> str | None:
-    """Read one command line at the ``Prompt>`` prompt, or ``None`` for a prompt.
+def read_interactive_command() -> tuple[str | None, str]:
+    """Read one command line at the ``Prompt>`` prompt.
 
-    Prints the prompt header, then reads a single line: one of the commands
-    (:func:`parse_command`) is returned as-is; any other line (or EOF / Ctrl-D
-    on an empty line, meaning "no command") is ``None``, i.e. the operator is
-    typing a prompt. The command line is consumed by the command, not folded
-    into the prompt text below it.
+    Prints the prompt header, then reads a single line and returns
+    ``(command, line)``: ``command`` is the command (:func:`parse_command`) or
+    ``None`` when the line is prompt text; ``line`` is the raw line as typed
+    (empty on EOF / Ctrl-D). The line is returned -- not just the command --
+    because a line that is not a command is the *first line of the prompt*:
+    it must not be thrown away, or a one-line prompt typed at ``Prompt>``
+    would be lost and the run would see no prompt at all.
     """
     print(PROMPT_HEADER)
     print(COMMAND_HELP)
     try:
         line = input("Prompt> ")
     except EOFError:
-        return None
-    return parse_command(line)
+        return None, ""
+    return parse_command(line), line
 
 
-def read_interactive_prompt() -> str:
+def read_interactive_prompt(first_line: str = "") -> str:
     """Read a prompt interactively from stdin.
 
     Lines are entered one per line (``input()``) until the user presses
@@ -90,8 +74,12 @@ def read_interactive_prompt() -> str:
     new dependency: plain line-oriented stdin cannot distinguish Ctrl-J or
     Shift-Enter from Enter anyway, so a terminal-aware readline library
     (e.g. prompt_toolkit) buys nothing here.
+
+    ``first_line`` is a line that was already read (the command line that
+    turned out not to be a command -- see :func:`read_interactive_command`);
+    it is the first line of the prompt and is never re-read from stdin.
     """
-    lines: list[str] = []
+    lines: list[str] = [first_line] if first_line.strip() else []
     while True:
         try:
             line = input("> " if lines else "Prompt> ")
@@ -107,7 +95,7 @@ def read_interactive_prompt() -> str:
     return prompt
 
 
-def resolve_prompt() -> str:
+def resolve_prompt(first_line: str = "") -> str:
     """Return the full task prompt for this run.
 
     The prompt itself is either the interactive input (the ``DEFAULT_PROMPT
@@ -115,7 +103,11 @@ def resolve_prompt() -> str:
     directory and the AGENTS.md pointer) is then appended in *both* cases,
     so the model sees the same framing however the prompt was entered.
     """
-    prompt = read_interactive_prompt() if DEFAULT_PROMPT is None else DEFAULT_PROMPT
+    prompt = (
+        read_interactive_prompt(first_line)
+        if DEFAULT_PROMPT is None
+        else DEFAULT_PROMPT
+    )
     prompt += f"\nThe working directory is {os.getcwd()}\n"
     prompt += "\nRead AGENTS.md if it exists."
     return prompt
@@ -212,8 +204,12 @@ def main() -> None:
     logger.log(f"session starting (cwd={os.getcwd()})")
 
     prompt: str | None = None
+    first_line = ""
     while True:
-        command = read_interactive_command() if DEFAULT_PROMPT is None else None
+        if DEFAULT_PROMPT is None:
+            command, first_line = read_interactive_command()
+        else:
+            command = None
         if command == "/exit":
             logger.log("session exited by the user (/exit)")
             print("Exiting.")
@@ -227,7 +223,7 @@ def main() -> None:
             logger.log(f"command: {command}")
             _run(command, prompt)
             return
-        prompt = resolve_prompt()
+        prompt = resolve_prompt(first_line)
         break
 
     logger.log(f"Prompt:\n{prompt}")
