@@ -13,6 +13,7 @@ make test     # run the pytest suite (no proxy needed; the client is stubbed)
 make coverage # run the pytest suite with a per-line coverage report
 make check    # lint + format-check + type-check + tests (make lint && make ty && make test)
 make release  # compile the single deployable binary: dist/coding-agent (see *Release build*)
+make install  # build the release binary and copy it to ~/bin/coding-agent
 make mrproper # remove the venv and all generated/build artifacts
 ```
 

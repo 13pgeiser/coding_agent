@@ -7,6 +7,7 @@
 #   make check    - run lint, ty and the test suite together
 #   make coverage - run the test suite with a coverage report
 #   make release  - compile the single deployable binary (dist/coding-agent)
+#   make install  - build the release binary and copy it into ~/bin/
 #   make mrproper - remove the venv and all generated/build artifacts
 
 PYTHON ?= python3
@@ -14,8 +15,9 @@ VENV := venv
 NUITKA := ./$(VENV)/bin/nuitka
 BIN_NAME := coding-agent
 DIST_DIR := dist
+PREFIX := $(HOME)/bin
 
-.PHONY: run lint ty test coverage mrproper check release
+.PHONY: run lint ty test coverage mrproper check release install
 
 # The venv interpreter is the sentinel that tells Make the environment is set up.
 # It has no prerequisites, so this recipe runs only when the venv is missing:
@@ -158,6 +160,18 @@ release: $(VENV)/bin/python
 	# hundred MB for this agent) beside the artifact, so only the binary is kept.
 	rm -rf $(DIST_DIR)/main.build $(DIST_DIR)/main.dist $(DIST_DIR)/main.onefile-build
 	@echo "Built $(DIST_DIR)/$(BIN_NAME): copy that one file to the target machine."
+
+# Install the agent: build the release binary (if needed) and copy it into
+# ~/bin/ so it is on PATH and usable from anywhere.
+#
+#   make install   # builds dist/coding-agent, then installs it to ~/bin/coding-agent
+#
+# The binary is self-contained (see `release` above): ~/bin/coding-agent runs
+# from whatever directory you invoke it in, with no venv and no repo needed.
+install: release
+	mkdir -p $(PREFIX)
+	cp -f $(DIST_DIR)/$(BIN_NAME) $(PREFIX)/$(BIN_NAME)
+	@echo "Installed $(PREFIX)/$(BIN_NAME)."
 
 # Thorough cleanup: drop the virtualenv, the release build and every artifact.
 mrproper:
