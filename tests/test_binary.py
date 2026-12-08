@@ -1,7 +1,7 @@
 """The compiled one-file binary must be able to *run the agent*.
 
 ``make release`` builds ``dist/coding-agent`` with Nuitka (see ``Makefile`` and
-the *Release build* section of ``AGENTS.md``), so what a deployment depends on is
+``docs/release.md``), so what a deployment depends on is
 checked here against a binary that has already been built:
 
 * it starts and reports the empty prompt -- proof the entry point is in there;
