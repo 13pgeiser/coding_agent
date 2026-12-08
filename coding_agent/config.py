@@ -61,6 +61,29 @@ REASONING_EFFORT = "medium"
 # run against the full window the proxy reports.
 MAX_CONTEXT = 262144
 
+# ``True``: the compaction trigger measures the payload the way the proxy does,
+# not the way tiktoken does.
+#
+# The two counts disagree, and the disagreement is not a rounding error -- it
+# grows with the payload. A run measured ``cl100k_base`` at 228,715 tokens while
+# the proxy reported ``prompt_tokens=268,907`` for the very same conversation:
+# a 17.5% under-count, i.e. **40,192 tokens** the budget check did not know
+# about. ``COMPACT_MARGIN`` is 32,768, so that single miscount *consumed the
+# entire margin*: the loop concluded it still had ~700 tokens of headroom and
+# ran on -- past the 262,144 window it was protecting, and past the point where
+# the console was already printing ``102.8%``. Compaction did not trigger for
+# 500 steps, and by the time a later run did cross the budget the payload had
+# grown so far that ``trim`` had almost nothing left to drop.
+#
+# The fix is to stop deciding on the *less* accurate of the two numbers. With
+# this on, :func:`coding_agent.agent._maybe_compact` compares the payload
+# against the budget using ``max(local_count, last_proxy_prompt_tokens)`` --
+# whichever measurement says the conversation is bigger -- and the per-step
+# display and the trigger then read the same number, so the percentage the
+# operator sees is the one the loop acts on. Set to ``False`` for the old
+# behaviour (tiktoken only), which is what made that run overflow silently.
+TRUST_PROXY_TOKENS = True
+
 # Upper bound on agent steps (one LLM round-trip + its tool executions each).
 #
 # It is the run's *backstop*, not its budget: it bounds what a runaway loop can
@@ -156,6 +179,60 @@ MAX_EMPTY_TURNS = 1
 # Configurable here in one place so operators can tune the retention/robustness
 # trade-off without touching the loop.
 COMPACT_MARGIN = 32768
+
+# Fraction of the payload the compaction margin grows by, on top of
+# ``COMPACT_MARGIN``, to cover the gap between ``cl100k_base`` and what the proxy
+# actually renders.
+#
+# ``COMPACT_MARGIN`` is a fixed 32,768 tokens, but the *gap* is not: it is
+# proportional to the payload (the tool schemas, the chat template's control
+# tokens and the reasoning scaffolding are rendered per turn). A run measured
+# tiktoken at 228,715 against the proxy's 268,907 -- a 17.5% gap that had eaten
+# the whole margin, leaving the loop believing it had 661 tokens of headroom
+# while it was 6,774 tokens past the window.
+#
+# With ``config.py:TRUST_PROXY_TOKENS`` on the proxy's own count is what decides,
+# so this margin is belt-and-braces: it is what protects a run against a proxy
+# that reports **no** usage at all (then the local count is all there is, and the
+# fixed margin is a guess). Set to ``0.05`` -- the measured gap was 17.5% at 228k
+# but a fifth of that is still a wide berth, and the margin grows with the
+# payload instead of being a constant the gap can outgrow. ``0`` keeps the plain
+# fixed margin.
+COMPACT_MARGIN_FACTOR = 0.05
+
+
+def compact_margin(payload_tokens: int = 0) -> int:
+    """Return the compaction margin for a payload of ``payload_tokens`` tokens.
+
+    ``COMPACT_MARGIN`` plus ``COMPACT_MARGIN_FACTOR`` of the payload -- never
+    less than the fixed margin. The *caller* is responsible for not letting the
+    margin eat the whole context window: ``compact_budget`` below does that, and
+    a budget of zero would make every compaction report "nothing can be
+    compacted" (which is what a small ``MAX_CONTEXT`` hit before this was
+    careful).
+    """
+    margin = COMPACT_MARGIN
+    if COMPACT_MARGIN_FACTOR > 0 and payload_tokens > 0:
+        margin = int(margin + payload_tokens * COMPACT_MARGIN_FACTOR)
+    return max(margin, 0)
+
+
+def compact_budget(max_context: int, payload_tokens: int = 0) -> int:
+    """Return the token budget a payload of ``payload_tokens`` must fit within.
+
+    The single place the loop's context budget is computed
+    (``max_context - compact_margin(...)``), so the trigger, the post-compaction
+    check and the console can never disagree about what "fits" means.
+
+    The margin is capped at half the window, so a small context (a test stub, or
+    a model whose window is smaller than ``COMPACT_MARGIN``) still leaves a
+    positive budget to compact *into*. A budget of zero or less would make every
+    compaction report "no compaction can make this fit" and change nothing --
+    the failure mode this guard exists to prevent.
+    """
+    margin = min(compact_margin(payload_tokens), max_context // 2)
+    return max_context - margin
+
 
 # Token budget for a *single tool's output*: no tool result is ever fed back
 # to the model with more than this many tokens. It is deliberately much

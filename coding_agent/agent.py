@@ -44,6 +44,7 @@ printed to the console is line-capped (see ``config.py:TOOL_OUTPUT_MAX_LINES``).
 """
 
 import json
+import logging
 import os
 import time
 from collections.abc import Mapping
@@ -574,6 +575,11 @@ def run_agent(
     step = start_step
     assistant_step = start_step
 
+    # The conversation's size, measured the way the proxy measures it (see
+    # :class:`PayloadSize` and ``config.py:TRUST_PROXY_TOKENS``). Empty until the
+    # first step counts it: before any request has been sent nothing is known.
+    size = PayloadSize()
+
     try:
         # Discover the proxy's model, context window, and reasoning support once,
         # up front. These calls hit the network, so if the proxy is not up (or a
@@ -662,8 +668,12 @@ def run_agent(
             steps.step = step_no
             # Token size of the conversation at the start of this step; the
             # per-step context display adds on what the step appends (see
-            # ``_context_used``).
+            # ``PayloadSize``). ``size`` carries the *proxy's* measurement of
+            # this conversation across steps, so the compaction trigger below
+            # budgets against the same number the console prints (see
+            # ``config.py:TRUST_PROXY_TOKENS``).
             sent_tokens = tokens_in_messages(messages)
+            size.local = sent_tokens
             logger.log(
                 f"step {step_no}: requesting completion "
                 f"({sent_tokens:,} tokens of conversation sent)"
@@ -677,9 +687,11 @@ def run_agent(
             # conversation", shared by the compaction below and the check after
             # it: the two used to compute it separately, so a change to the
             # margin reached one and not the other and the loop could quietly
-            # stop protecting the budget. ``_maybe_compact`` derives the same
-            # value itself, so both always agree.
-            budget = max_context - COMPACT_MARGIN
+            # stop protecting the budget. ``config.compact_budget`` is now the
+            # single definition, and the margin *scales with the payload* (see
+            # ``config.py:COMPACT_MARGIN_FACTOR``) -- a fixed 32,768 was smaller
+            # than the tokenizer/proxy gap the loop had already measured.
+            budget = config.compact_budget(max_context, sent_tokens)
 
             # Before requesting the next step, make sure the conversation still
             # fits within the proxy's context budget. Once the budget is spent,
@@ -687,12 +699,24 @@ def run_agent(
             # task going without overflowing the context window. ``force`` is
             # the ``/compact`` command: it compacts on the first step even when
             # the conversation still fits.
+            #
+            # ``used_tokens`` is the proxy's measurement of this payload (or the
+            # local count when it has reported none), which is the number the
+            # per-step display shows: the trigger used to decide on a tiktoken
+            # count that ran 17.5% *below* what the proxy saw, so a conversation
+            # that was already past the context window read as having headroom
+            # and compaction never fired.
             _maybe_compact(
                 console,
                 messages,
                 max_context,
                 model=model,
                 budget=budget,
+                used_tokens=(
+                    size.sync(tokens_in_messages(messages))
+                    if config.TRUST_PROXY_TOKENS
+                    else None
+                ),
                 # The forced compaction (``/compact``) runs before the *second*
                 # step: the first step always starts from the bare head (the
                 # system prompt + the task, or a replayed conversation), and
@@ -705,15 +729,12 @@ def run_agent(
             # that the payload now fits the budget (and ``sent_tokens`` was taken
             # before compaction, so it is stale once history was replaced).
             #
-            # When the payload is *still* over the budget, the conversation has
-            # been reduced as far as it can be -- compaction protects the system
-            # prompt, the user task and the replay-valid recent suffix, and
-            # condenses the oversized tool results inside that suffix as its last
-            # resort. Stopping the run would throw away everything the model has
-            # done, so instead the loop says so and sends the request anyway: the
-            # payload is smaller than it was, and a proxy that refuses it answers
-            # with an error the loop can report rather than a silently dead run.
+            # A compaction replaced the history, so the proxy's measurement of
+            # the *old* one no longer describes what will be sent: drop it and
+            # let the next completion's usage re-establish it. Keeping a stale
+            # large number would keep warning about a payload that is gone.
             sent_tokens = tokens_in_messages(messages)
+            size = PayloadSize(sent_tokens)
             if sent_tokens > budget:
                 logger.log(
                     f"conversation is still over the compaction budget after "
@@ -780,6 +801,15 @@ def run_agent(
             # can spot a response that was cut off mid-way (``"length"``).
             finish_reason = last_finish_reason
 
+            # The proxy's own count of the payload it just processed (plus the
+            # assistant turn now appended to it). This is the measurement the
+            # compaction trigger and the per-step display share -- see
+            # :class:`PayloadSize` and ``config.py:TRUST_PROXY_TOKENS``. Recording
+            # it here, once per step, is what keeps the two in agreement: the
+            # trigger used to budget on a tiktoken count that ran well below what
+            # the proxy actually saw.
+            size.observe(tokens_in_messages(messages), usage)
+
             # The model's reasoning was already shown live as it was streamed in
             # (see ``_run_completion``); here we only append its turn (content +
             # any tool calls) to history.
@@ -838,7 +868,7 @@ def run_agent(
                             }
                         )
                         logger.log(f"step {step + 1} tool result ({name}): {result}")
-                        step_used = _context_used(sent_tokens, usage, messages)
+                        step_used = size.sync(tokens_in_messages(messages))
                         _log_context(step + 1, step_used, max_context)
                         console.print(
                             Panel(
@@ -867,7 +897,7 @@ def run_agent(
                     _print_context(
                         console,
                         step + 1,
-                        _context_used(sent_tokens, usage, messages),
+                        size.sync(tokens_in_messages(messages)),
                         max_context,
                     )
                     continue
@@ -897,7 +927,7 @@ def run_agent(
             # If the model didn't call a tool, it's finished and replying to the
             # user
             if not tool_calls:
-                used = _context_used(sent_tokens, usage, messages)
+                used = size.sync(tokens_in_messages(messages))
                 _log_context(step + 1, used, max_context)
                 if (message.get("content") or "").strip():
                     # A normal turn has content; that is the answer.
@@ -1082,7 +1112,7 @@ def run_agent(
                             justify="center",
                         )
 
-                step_used = _context_used(sent_tokens, usage, messages)
+                step_used = size.sync(tokens_in_messages(messages))
                 _log_context(step + 1, step_used, max_context)
 
                 # Cap only what is printed to the console; the full output is
@@ -1114,15 +1144,22 @@ def run_agent(
             logger.log(
                 f"the run resumes at step {start_step + 1}, which is already at "
                 f"or past this run's limit of {max_steps}: no step is run, and "
-                f"the checkpoint {session_file} is left as it is"
+                f"the checkpoint {session_file} is left as it is. To continue it, "
+                f"set config.MAX_STEPS to at least {start_step + 1}"
             )
             console.print(
                 "[yellow]Nothing to do[/yellow]: the resumed run starts at "
                 f"step [b]{start_step + 1}[/b], past this run's limit of "
                 f"[b]{max_steps}[/b]. The checkpoint "
-                f"[b]{session_file}[/b] is left in place -- raise "
-                "[b]config.MAX_STEPS[/b] (or the run's own limit) to continue "
-                "it.",
+                f"[b]{session_file}[/b] is left in place.",
+                justify="center",
+            )
+            # The exact remedy, on its own short line (a wrapped paragraph hides
+            # it -- see the cap message above).
+            console.print(
+                f"[dim]No step was run. To continue this checkpoint, set "
+                f"[b]config.MAX_STEPS[/b] to at least [b]{start_step + 1}[/b] "
+                "and start again.[/dim]",
                 justify="center",
             )
             return
@@ -1144,6 +1181,7 @@ def run_agent(
                 if steps.last_notes
                 else ""
             )
+            + f"; to let it run further, set config.MAX_STEPS above {max_steps}"
         )
         console.print(
             "[yellow]Stopped[/yellow]: reached the maximum of "
@@ -1156,6 +1194,15 @@ def run_agent(
                 if steps.last_notes
                 else ""
             ),
+            justify="center",
+        )
+        # The remedy, on its own line: a suggestion buried in a wrapped paragraph
+        # is what left an operator raising ``MAX_STEPS`` by hand to discover that
+        # the resumed run then starts past its own limit and does nothing.
+        console.print(
+            f"[dim]To let it run further, set [b]config.MAX_STEPS[/b] above "
+            f"[b]{max_steps}[/b]; the resumed run would otherwise start past "
+            "this limit and run no step.[/dim]",
             justify="center",
         )
     except KeyboardInterrupt:
@@ -1561,22 +1608,123 @@ def _log_replayed_messages(messages: list[ChatCompletionMessageParam]) -> None:
     )
 
 
+class PayloadSize:
+    """The conversation's token size, measured the way the proxy measures it.
+
+    The loop has **two** token counts available and they disagree:
+
+    * ``tokens_in_messages`` -- ``cl100k_base`` over the messages, computed
+      locally, exact for whatever it is handed; and
+    * ``usage.prompt_tokens`` -- the proxy's own count of the payload it just
+      processed (and, for chat models, of the *rendered* prompt: the tool
+      schemas, the chat template's control tokens and the reasoning scaffolding
+      are all in the proxy's number and none of them are in the messages).
+
+    A run measured the two at 228,715 and 268,907 for the same conversation --
+    a 40,192-token gap that grew monotonically with the payload. Deciding on
+    the local one meant the compaction budget was checked against a number the
+    proxy never agreed with, and ``COMPACT_MARGIN`` (32,768) was entirely
+    consumed by the discrepancy: the loop believed it had headroom while it was
+    already over the context window (see ``config.py:TRUST_PROXY_TOKENS``).
+
+    This class is the **single source of truth** for "how big is this payload",
+    so the per-step display and the compaction trigger can never read different
+    numbers again. It keeps the largest measurement the proxy has ever made of
+    this conversation (a proxy's count is not strictly monotonic -- a
+    re-rendered prompt can come back smaller -- and the *largest* is the one
+    that says how much of the window the conversation really occupies), plus
+    the local count of the turns appended since that measurement.
+
+    Attributes:
+        local: the current ``tokens_in_messages`` of the whole conversation.
+        proxy: the proxy's ``prompt_tokens`` for the payload it last saw, or
+            ``None`` when it has reported none.
+    """
+
+    __slots__ = ("local", "proxy", "proxy_local_baseline")
+
+    def __init__(self, local: int = 0, proxy: int | None = None) -> None:
+        self.local = local
+        self.proxy = proxy
+        # ``tokens_in_messages`` at the moment ``proxy`` was measured. The
+        # tokens appended *after* that measurement are only knowable locally,
+        # so they are added to the proxy's number rather than double-counted.
+        self.proxy_local_baseline = local if proxy is not None else 0
+
+    def observe(self, local: int, usage: CompletionUsage | None) -> None:
+        """Record a fresh local count and whatever the proxy reported for it.
+
+        ``usage`` is the ``CompletionUsage`` of the completion that was sent
+        this payload (``None`` when the proxy reported none, or when the
+        request was rejected before any usage came back).
+        """
+        self.local = local
+        prompt = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        if prompt is not None:
+            # Keep the *largest* count the proxy has reported: the conversation
+            # only grows within a step, and a later, smaller report for a
+            # re-rendered prompt does not mean the window has room again.
+            self.proxy = max(int(prompt), self.proxy or 0)
+            self.proxy_local_baseline = local
+
+    def note(self, added: int) -> None:
+        """Record ``added`` tokens appended to the conversation since ``observe``."""
+        self.local += added
+
+    @property
+    def used(self) -> int:
+        """The payload size to display and to budget against.
+
+        The proxy's count plus the turns appended since it was taken when the
+        proxy has reported one; the local count otherwise. With
+        ``config.py:TRUST_PROXY_TOKENS`` off the local count wins outright,
+        which is the pre-existing behaviour.
+        """
+        if config.TRUST_PROXY_TOKENS and self.proxy is not None:
+            return max(
+                self.proxy + max(self.local - self.proxy_local_baseline, 0),
+                self.local,
+            )
+        return self.local
+
+    def sync(self, local: int) -> int:
+        """Refresh the local count of the whole conversation; return :attr:`used`.
+
+        Call this before reading :attr:`used` once the history has grown (a tool
+        result appended, a compaction that replaced turns): the proxy's number
+        describes the payload it last saw, so the *local* count has to be current
+        for the tokens appended after that measurement to be accounted for.
+        Deriving it here -- instead of asking each of the loop's display sites to
+        remember -- is what keeps the percentage printed on a step and the number
+        the compaction trigger budgets against from drifting apart again.
+
+        ``local`` is the *whole* conversation, so re-basing the proxy's baseline
+        to it is what makes this idempotent: calling it twice with the same
+        history gives the same answer, instead of adding the same tokens twice.
+        """
+        self.local = local
+        if self.proxy is not None:
+            self.proxy_local_baseline = local
+        return self.used
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostics
+        return f"PayloadSize(local={self.local}, proxy={self.proxy}, used={self.used})"
+
+
 def _context_used(
     sent_tokens: int, usage: CompletionUsage | None, messages: list
 ) -> int:
     """Return the conversation's token size now, as precisely as available.
 
-    Prefers the proxy's own count of the payload it just processed
-    (``usage.prompt_tokens``, reported via ``stream_options: {"include_usage": true}``)
-    and adds the tokens this step appended to the conversation (counted locally
-    with tiktoken); when the proxy reports no usage it falls back to a purely
-    local count of the whole conversation. Either way the result is the size of
-    the payload the next request will send.
+    Kept for the callers that only have a ``usage`` and a message list to hand.
+    It is :meth:`PayloadSize.used` for the one-step case; the loop proper carries
+    a :class:`PayloadSize` so the compaction trigger and the display share a
+    measurement (see ``config.py:TRUST_PROXY_TOKENS``).
     """
-    added = tokens_in_messages(messages) - sent_tokens
-    if usage is not None and getattr(usage, "prompt_tokens", None) is not None:
-        return int(usage.prompt_tokens) + added
-    return sent_tokens + added
+    size = PayloadSize(sent_tokens)
+    size.note(tokens_in_messages(messages) - sent_tokens)
+    size.observe(sent_tokens, usage)
+    return size.sync(tokens_in_messages(messages))
 
 
 def _context_subtitle(step_no: int, used: int, max_context: int) -> str:
@@ -1585,7 +1733,24 @@ def _context_subtitle(step_no: int, used: int, max_context: int) -> str:
     Shown as a panel ``subtitle`` (the box's bottom border) under each step's
     tool output -- e.g. ``Step 1 Context: 6,040 / 262,144 tokens (2.3%)`` --
     so the context report sits inside the box next to the output it belongs to.
+
+    At or over the context window the subtitle turns **red and says so**, because
+    a run spent 125 steps printing ``102.8%`` in a dim grey nobody read while the
+    loop believed it had headroom (see ``config.py:TRUST_PROXY_TOKENS``). A
+    percentage the operator should act on has to look like one.
     """
+    if max_context > 0 and used >= max_context:
+        return (
+            f"[red]Step {step_no}[/red] [bold red]Context OVER the window:[/bold red] "
+            f"[b]{used:,} / {max_context:,} tokens "
+            f"({100.0 * used / max_context:.1f}%)[/b]"
+        )
+    if max_context > 0 and used >= max_context * 0.9:
+        return (
+            f"[yellow]Step {step_no}[/yellow] [yellow]Context nearly full:[/yellow] "
+            f"[b]{used:,} / {max_context:,} tokens "
+            f"({100.0 * used / max_context:.1f}%)[/b]"
+        )
     return (
         f"[dim]Step {step_no}[/dim] Context: [b]{used:,} / {max_context:,} tokens "
         f"({100.0 * used / max_context:.1f}%)"
@@ -1598,11 +1763,28 @@ def _print_context(console: Console, step_no: int, used: int, max_context: int) 
 
 
 def _log_context(step_no: int, used: int, max_context: int) -> None:
-    """Append the per-step context usage to the log: used / max tokens (pct)."""
-    logger.log(
+    """Append the per-step context usage to the log: used / max tokens (pct).
+
+    A step at or over the context window is logged at ``WARNING`` (and says
+    ``OVER the context window``), not buried among the ``INFO`` lines: the run
+    that motivated this printed ``step 500 context: 269,418 / 262,144 tokens
+    (102.8%)`` at ``INFO`` and the loop carried on for 125 more steps.
+    """
+    over = max_context > 0 and used >= max_context
+    message = (
         f"step {step_no} context: {used:,} / {max_context:,} tokens "
         f"({100.0 * used / max_context:.1f}%)"
     )
+    if over:
+        logger.log(
+            f"{message} -- OVER the context window: compaction could not bring "
+            "the protected turns (system prompt, task, replay-valid recent "
+            "suffix) down to fit, so the next request is over-budget and the "
+            "proxy may reject it",
+            level=logging.WARNING,
+        )
+    else:
+        logger.log(message)
 
 
 def _maybe_compact(
@@ -1614,6 +1796,7 @@ def _maybe_compact(
     budget: int | None = None,
     supported: bool | None = None,
     force: bool = False,
+    used_tokens: int | None = None,
 ) -> CompactionResult | None:
     """Compact ``messages`` in place if it has grown past the context budget.
 
@@ -1626,6 +1809,22 @@ def _maybe_compact(
     unchanged, only the "still within budget, nothing to do" short-circuit is
     skipped. Returns the :class:`CompactionResult`, or ``None`` when no
     compaction was needed (or could be attempted).
+
+    **The trigger measures what the proxy measures, not what tiktoken does.**
+    ``used_tokens`` is the caller's :attr:`PayloadSize.used` -- the proxy's own
+    ``prompt_tokens`` for the payload it last saw, plus the turns appended since.
+    It is the number the per-step display prints, so the trigger and the display
+    can no longer disagree. A run that measured 228,715 locally against the
+    proxy's 268,907 was over the 262,144 window for its last 125 steps while the
+    local count said it had headroom (``config.py:TRUST_PROXY_TOKENS``). When
+    ``used_tokens`` is ``None`` the payload is counted locally, exactly as before
+    -- the fallback for a caller with no usage to report (a forced compaction on
+    the first step, a test, ``TRUST_PROXY_TOKENS`` off).
+
+    The *strategies* still compact ``messages`` and still measure them with
+    tiktoken: what the proxy sees cannot be edited message by message, and a
+    local measurement is the only one that can tell two candidate rewrites apart.
+    Only the decision to compact at all is taken on the proxy's number.
 
     **A failed compaction is never fatal.** ``compact_conversation`` normalises
     every strategy failure to ``CompactionError`` (a ``RuntimeError``; see
@@ -1647,10 +1846,14 @@ def _maybe_compact(
     than stopping a run whose conversation it could not shrink any further.
     """
     if budget is None:
-        budget = max_context - COMPACT_MARGIN
+        # A caller that did not compute the budget gets the standard one: the
+        # margin grows with the payload so the fixed 32,768 cannot be outgrown
+        # by the tokenizer/proxy gap (see ``config.py:COMPACT_MARGIN_FACTOR``).
+        budget = config.compact_budget(max_context, tokens_in_messages(messages))
 
     # Free to run: still within the safety budget (and not a forced compaction).
-    used = tokens_in_messages(messages)
+    # The proxy's measurement when the caller has one (see the docstring).
+    used = used_tokens if used_tokens is not None else tokens_in_messages(messages)
     if used <= budget and not force:
         return None
     if force:

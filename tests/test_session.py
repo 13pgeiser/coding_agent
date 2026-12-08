@@ -384,18 +384,18 @@ def test_resume_replays_history_and_continues(session_file, capsys, monkeypatch)
     assert "Resuming" in out
     # The replayed history: the fresh head plus the saved conversation -- the
     # assistant tool call and its tool result, i.e. the steps the interrupted run
-    # took are all back and handed to the model again.
-    assert seen["n"] == 6
+    # took are all back and handed to the model again. The checkpoint's *own*
+    # head is not replayed after it (that would be a second system prompt and a
+    # second task; see ``session.replay_messages``).
+    assert seen["n"] == 4
     assert [m["role"] for m in seen["sent"]] == [
-        "system",
-        "user",
         "system",
         "user",
         "assistant",
         "tool",
     ]
-    assert seen["sent"][4]["tool_calls"][0]["function"]["name"] == "run_shell"
-    assert seen["sent"][5]["content"] == "ok"
+    assert seen["sent"][2]["tool_calls"][0]["function"]["name"] == "run_shell"
+    assert seen["sent"][3]["content"] == "ok"
     exec_mock.assert_not_called()
     assert "Step 2" in out  # continues at step 2, not step 1
     assert not os.path.exists(session_file)  # finished run clears the file
@@ -438,7 +438,7 @@ def test_resume_replays_the_saved_reasoning_and_arguments(session_file, monkeypa
     monkeypatch.setattr(agent, "_run_completion", _fake)
     run_agent("task")
 
-    turn = seen["sent"][4]
+    turn = seen["sent"][2]
     assert turn["content"] == "let me look"
     assert turn["tool_calls"] == [
         {
@@ -450,7 +450,9 @@ def test_resume_replays_the_saved_reasoning_and_arguments(session_file, monkeypa
             },
         }
     ]
-    assert seen["sent"][5]["content"] == "the file contents"
+    assert seen["sent"][3]["content"] == "the file contents"
+    # The checkpoint's own head is not replayed behind the fresh one.
+    assert sum(1 for m in seen["sent"] if m["role"] == "system") == 1
 
 
 def test_resume_ignores_the_current_prompt(session_file, capsys, monkeypatch):
@@ -498,13 +500,12 @@ def test_resume_ignores_the_current_prompt(session_file, capsys, monkeypatch):
     assert "different prompt" in out
     assert "a different task" not in out
     # The saved step is back: the fresh head, then the conversation the
-    # checkpoint describes (its own system prompt + task + the replayed turn and
-    # its tool result), with the new prompt appended as a user turn *before* the
-    # trailing assistant/tool block so nothing is orphaned.
-    assert seen["n"] == 6
+    # checkpoint describes (its replayed turn and its tool result), with the new
+    # prompt appended as a user turn *before* the trailing assistant/tool block so
+    # nothing is orphaned. The checkpoint's own head is *dropped* -- replaying it
+    # behind the fresh one sent the model two system prompts and two tasks.
+    assert seen["n"] == 4
     assert [m["role"] for m in seen["sent"]] == [
-        "system",
-        "user",
         "system",
         "user",
         "assistant",
@@ -512,10 +513,9 @@ def test_resume_ignores_the_current_prompt(session_file, capsys, monkeypatch):
     ]
     assert seen["sent"][0]["content"] == SYSTEM_PROMPT
     assert seen["sent"][1]["content"] == "task"
-    assert seen["sent"][2]["content"] == "sys"
-    assert seen["sent"][3]["content"] == "a different task"
-    assert seen["sent"][4]["content"] == "looking"
-    assert seen["sent"][5]["content"] == "ok"
+    assert seen["sent"][2]["content"] == "looking"
+    assert seen["sent"][3]["content"] == "ok"
+    assert sum(1 for m in seen["sent"] if m["role"] == "system") == 1
     assert not os.path.exists(session_file)
 
 
@@ -669,11 +669,10 @@ def test_orphaned_tool_result_is_dropped_on_replay(session_file, monkeypatch):
     monkeypatch.setattr(agent, "_run_completion", _fake)
     run_agent("task")
 
-    # The checkpoint's own head plus the turn whose result was answered; the
-    # orphaned result is not in the history at all.
+    # The fresh head plus the turn whose result was answered; the checkpoint's own
+    # head is dropped (it would be a second system prompt + task) and the orphaned
+    # result is not in the history at all.
     assert [m["role"] for m in seen["sent"]] == [
-        "system",
-        "user",
         "system",
         "user",
         "assistant",
@@ -752,13 +751,13 @@ def test_a_crashed_run_is_resumed_end_to_end(
     assert "Step 3" in out  # the saved step is re-entered, not step 1
     # The replayed conversation *is* the payload the resumed run's first request
     # carries: this run's head (system prompt + the prompt typed at this start),
-    # then the saved turns verbatim -- the saved task, the two assistant tool
-    # calls with their arguments, and the tool results the first run executed.
+    # then the saved turns verbatim -- the two assistant tool calls with their
+    # arguments, and the tool results the first run executed. The checkpoint's own
+    # head is dropped rather than replayed behind this one (two system prompts and
+    # two tasks in one request is what that used to produce).
     assert len(sent) == 1
     payload = sent[0]["messages"]
     assert [m["role"] for m in payload] == [
-        "system",
-        "user",
         "system",
         "user",
         "assistant",
@@ -768,8 +767,8 @@ def test_a_crashed_run_is_resumed_end_to_end(
     ]
     assert payload[0]["content"] == SYSTEM_PROMPT
     assert payload[1]["content"] == "a completely different prompt"
-    assert payload[3]["content"] == "do the thing"  # the saved task is kept
-    for index, number in ((4, "1"), (6, "2")):
+    assert sum(1 for m in payload if m["role"] == "system") == 1
+    for index, number in ((2, "1"), (4, "2")):
         calls = payload[index]["tool_calls"]
         assert [call["function"]["name"] for call in calls] == ["run_shell"]
         assert json.loads(calls[0]["function"]["arguments"]) == {
@@ -781,8 +780,8 @@ def test_a_crashed_run_is_resumed_end_to_end(
     # The log records the replay turn by turn -- the evidence that the steps went
     # back to the model is there for a real run too, not just a stubbed one.
     text = isolated_log.read_text(encoding="utf-8")
-    assert "session replay [4] assistant tool call: run_shell args=" in text
-    assert "session replay: handing 8 message(s) back to the model" in text
+    assert "session replay [2] assistant tool call: run_shell args=" in text
+    assert "session replay: handing 6 message(s) back to the model" in text
     # The finished run clears the checkpoint, so the next start is fresh again.
     assert not os.path.exists(session_file)
 
@@ -831,13 +830,15 @@ def test_resume_sends_the_saved_steps_to_the_model(
         run_agent("task")
 
     text = isolated_log.read_text(encoding="utf-8")
-    assert "session replay [4] assistant:" in text
+    # Indices 2 and 3: the fresh head occupies 0 and 1, and the checkpoint's own
+    # head is dropped rather than replayed behind it.
+    assert "session replay [2] assistant:" in text
     assert "let me read the file" in text
-    assert "session replay [4] assistant tool call: read_file args=" in text
+    assert "session replay [2] assistant tool call: read_file args=" in text
     assert "read_file args=" in text
-    assert "session replay [5] tool:" in text
+    assert "session replay [3] tool:" in text
     assert "the whole file, verbatim" in text
-    assert "session replay: handing 6 message(s) back to the model" in text
+    assert "session replay: handing 4 message(s) back to the model" in text
     # ... and the step that follows the replay is the one the replay left the
     # loop on (step 2, i.e. the checkpoint's step 1 plus one).
     assert "step 2: requesting completion" in text
@@ -875,11 +876,11 @@ def test_resume_logs_every_replayed_turn(session_file, isolated_log, monkeypatch
 
     text = isolated_log.read_text(encoding="utf-8")
     assert "session replay: handing" in text
-    # The replayed turns are all there -- and the prompt typed at this start was
-    # not appended, because the conversation already carries it.
-    assert "session replay [3] user:" in text
-    assert "session replay [4] assistant:" in text
-    assert "session replay [5] tool:" in text
+    # The replayed turns are all there (indices 2 and 3 -- the fresh head takes 0
+    # and 1, and the checkpoint's own head is dropped) -- and the prompt typed at
+    # this start was not appended, because the conversation already carries it.
+    assert "session replay [2] assistant:" in text
+    assert "session replay [3] tool:" in text
     assert "appended to the resumed conversation" not in text
 
 
@@ -914,12 +915,21 @@ def test_resume_reports_a_stale_head_is_rebuilt(session_file, monkeypatch):
     # The request starts with this run's head -- the system prompt the loop is
     # running on and the prompt typed at this start -- and the saved turns,
     # verbatim, follow it.
+    # The stale head is *dropped*, not replayed after the fresh one: the fresh
+    # head above already is a system prompt + task, so keeping the saved pair sent
+    # the model two system prompts and two tasks on every resume (and ~1k tokens
+    # of duplicate payload). This run's head is the only one in the request.
     assert seen["sent"][0]["content"] == SYSTEM_PROMPT
     assert seen["sent"][1]["content"] == "task"
-    assert seen["sent"][2]["content"] == "an old system prompt"
-    assert seen["sent"][3]["content"] == "an old task"
-    assert seen["sent"][4]["content"] == "looking"
-    assert seen["sent"][5]["content"] == "ok"
+    assert [m["role"] for m in seen["sent"]] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+    ]
+    assert seen["sent"][2]["content"] == "looking"
+    assert seen["sent"][3]["content"] == "ok"
+    assert sum(1 for m in seen["sent"] if m["role"] == "system") == 1
 
 
 def test_resume_false_forces_a_fresh_start(session_file, capsys, monkeypatch):

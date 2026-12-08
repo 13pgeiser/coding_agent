@@ -77,6 +77,7 @@ tests/
 ├── test_agent.py       # the tool-calling loop (stubbed client), incl. the compaction it must survive, the reasoning-effort negotiation, and the total stream timeout
 ├── test_binary.py      # the compiled binary from `make release`: runs without a venv, acts as an interpreter, runs the agent against a proxy, resumes a checkpoint (skipped until dist/coding-agent exists)
 ├── test_compaction.py  # compaction: scoring, the four rungs of the ladder (summarize / trim / shrink / condense), and every proxy failure the fallback must survive
+├── test_context_budget.py # the context budget the trigger reads: PayloadSize (the proxy's count vs tiktoken's), the scaling margin, the loud over-window display, and the cap naming the limit to raise
 ├── test_config_cli.py  # proxy config + CLI prompt assembly (incl. interactive prompt)
 ├── test_impl.py        # each tool implementation + shared helpers
 ├── test_logging.py     # the append-only log.txt logger (exceptions, tracebacks)
@@ -383,6 +384,17 @@ be picked up where it stopped, instead of restarting from scratch:
   prompt typed at this start), and the saved turns are appended after them. A
   checkpoint that predates a change to either would otherwise hand the model a
   head it is no longer running on.
+- **The checkpoint's own head is dropped, not replayed** (`session.py:_drop_head`).
+  A checkpoint stores the whole conversation, head included, and `replay_messages`
+  builds a *fresh* head -- so leaving the saved pair in sent the model **two
+  system prompts and two tasks** on every resume (a real run logged
+  `session replay [0] system` *and* `[2] system`, `[3] user` *and* `[5] user`:
+  ~1k tokens of duplicate payload and a conversation whose opening the model
+  could not tell apart). Only a leading `system` + `user` pair is dropped, so a
+  conversation that starts on an assistant turn (or a head an older version
+  already stripped) is left exactly as it is. The follow-up path
+  (`agent.py:_continued_messages`) already stripped this pair; doing it in
+  `replay_messages` is what makes both paths agree.
 - **The replay is validated.** A history the proxy would reject is not replayed:
   a trailing assistant turn whose tool calls have no answers is dropped (the step
   is requested again), and turns whose `tool` results answer nothing are dropped
@@ -477,9 +489,16 @@ that ending into a **handover**:
 - **A resume that starts past its own limit does nothing.** A checkpoint taken by
   a run with a *larger* budget than this one re-enters at a step that is already
   at or past this run's cap; the loop says so (`Nothing to do: the resumed run
-  starts at step 6, past this run's limit of 5 ... raise config.MAX_STEPS`) and
-  leaves both the checkpoint and the handover untouched -- no step is run, and
-  the earlier run's notes are not overwritten by a run that did no work.
+  starts at step 6, past this run's limit of 5 ...`) and leaves both the
+  checkpoint and the handover untouched -- no step is run, and the earlier run's
+  notes are not overwritten by a run that did no work.
+- **Both cap messages name the number to set.** `Stopped: reached the maximum of
+  500 steps` and the `Nothing to do` line above each print the remedy with a
+  concrete value (`set config.MAX_STEPS above 500` / `set config.MAX_STEPS to at
+  least 501`), on their own line so Rich's wrapping cannot hide it. The old text
+  said only "raise config.MAX_STEPS" -- so an operator raised it by hand and then
+  found the resumed run *still* started past its own limit and ran no step, which
+  is the dead end the handover was supposed to remove.
 - The handover is written next to the **checkpoint** (derived from
   `session_file`, not read from the working directory), so a run pointed at a
   throwaway checkpoint -- a test, another working directory -- never writes into
@@ -652,7 +671,42 @@ spent it compacts (compressing older turns) before requesting the next step.
 
 - **Compaction margin** is configurable in `config.py:COMPACT_MARGIN` (default
   `32768`). While under it the loop runs without interruption; once spent it
-  compacts before the next step.
+  compacts before the next step. It is a *floor*, not the whole margin:
+  `config.py:COMPACT_MARGIN_FACTOR` (default `0.05`) adds 5% of the payload on
+  top, because the gap the margin has to cover is **proportional to the payload**,
+  not constant (see *The trigger measures what the proxy measures* below).
+  `config.compact_budget(max_context, payload_tokens)` is the single definition
+  of the budget, capped so the margin can never eat more than half the window
+  (a margin larger than the window would make every budget zero and turn every
+  compaction into "nothing can be compacted to fit").
+- **The trigger measures what the proxy measures** (`config.py:TRUST_PROXY_TOKENS`,
+  default `True`). The loop has *two* token counts and they disagree, by an amount
+  that **grows with the payload**: a run measured `cl100k_base` at **228,715**
+  while the proxy reported `prompt_tokens=268,907` for the very same conversation
+  -- a 17.5% gap, **40,192 tokens** the budget check did not know about. The
+  proxy's number includes what the messages do not: the tool schemas, the chat
+  template's control tokens and the reasoning scaffolding, all rendered per turn.
+  Deciding on the *local* count meant `COMPACT_MARGIN` (32,768) was smaller than
+  that discrepancy, so the margin was **consumed by the miscount**: the loop
+  concluded it still had ~700 tokens of headroom and ran on -- 500 steps, past the
+  262,144 window it was protecting, with the console printing `102.8%` and
+  **compaction never firing once**. `agent.py:PayloadSize` is now the single
+  source of truth for "how big is this payload": it keeps the largest
+  `prompt_tokens` the proxy has reported plus the turns appended since, and both
+  the compaction trigger (`_maybe_compact(used_tokens=...)`) and the per-step
+  display read it, so the percentage the operator sees is the number the loop
+  acts on. Set to `False` for the old tiktoken-only behaviour. The *strategies*
+  still measure `messages` with tiktoken (what the proxy sees cannot be edited
+  message by message); only the decision to compact at all is taken on the
+  proxy's number. `tests/test_context_budget.py` pins this with the run's own
+  numbers.
+- **A step at or over the context window is loud.** A run printed
+  `step 500 context: 269,418 / 262,144 tokens (102.8%)` at `INFO` in dim grey and
+  carried on for 125 more steps, so the display now escalates: at 90% of the
+  window the subtitle turns **yellow** (`Context nearly full`), at or over it
+  **red** (`Context OVER the window`), and `_log_context` writes that step at
+  `logging.WARNING` naming the fact that the proxy may reject the request. A
+  percentage the operator should act on has to look like one.
 - **Tool-output margin** is a separate, much smaller budget, `config.py:OUTPUT_MARGIN`
   (default `16384`): every tool result is bounded to it before it is fed back to
   the model -- an over-budget result is *condensed* to a bounded head/tail summary,

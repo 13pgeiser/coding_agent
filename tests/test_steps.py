@@ -352,10 +352,9 @@ def test_no_handover_means_no_extra_turn(workspace, monkeypatch):
     run_agent("do the thing", session_file=str(workspace.session))
     assert len(sent) == 1
     # This run's head, then the saved turns verbatim -- and *no* handover turn:
-    # there was no handover to deliver.
+    # there was no handover to deliver. The checkpoint's own head is dropped
+    # rather than replayed behind this one (see ``session.replay_messages``).
     assert [m["role"] for m in sent[0]] == [
-        "system",
-        "user",
         "system",
         "user",
         "assistant",

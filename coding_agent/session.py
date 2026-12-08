@@ -301,6 +301,19 @@ def replay_messages(
     # same two messages it already has, under a saved step number.
     if len(saved) <= 2 and all(m.get("role") in ("system", "user") for m in saved):
         return _head(system_prompt, task), False
+    # Drop the checkpoint's own head. The fresh head above already *is* one --
+    # ``[system prompt, task]`` -- so keeping the saved pair too sent the model a
+    # duplicated system prompt and a duplicated task on every resume (a run in
+    # this repo replayed ``session replay [0] system`` and ``[2] system``, and
+    # ``[3] user`` and ``[5] user``: two of each, ~1k tokens of it, plus a
+    # conversation whose opening the model could not tell apart). The follow-up
+    # path already stripped this pair (``agent.py:_continued_messages``); doing it
+    # here means both paths agree, and it is where the duplicate head is created.
+    saved = _drop_head(saved)
+    # Stripping the head can leave nothing but a trailing incomplete/orphaned
+    # fragment, so re-check that a *conversation* is left to send.
+    if not _has_conversation(saved):
+        return _head(system_prompt, task), False
     # The plain dicts read back from the checkpoint are the same chat messages the
     # loop sends (JSON round-trips them unchanged); the cast is only the type
     # checker being told so -- a checkpoint message that is not valid here would
@@ -309,6 +322,37 @@ def replay_messages(
         *_head(system_prompt, task),
         *(cast(ChatCompletionMessageParam, m) for m in saved),
     ], True
+
+
+def _drop_head(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return ``messages`` without a leading system-prompt + task pair.
+
+    A checkpoint stores the whole conversation, head included (its system prompt
+    and its task), and :func:`replay_messages` builds a *fresh* head from this
+    run's configuration -- so the saved pair is redundant and, left in, a
+    duplicate. Only a leading ``system``/``user`` pair is dropped: anything else
+    (a conversation that starts on an assistant turn, a head already stripped by
+    an older version) is left exactly as it is, because guessing at a task turn
+    that is really part of the conversation would silently lose it.
+    """
+    if (
+        len(messages) >= 2
+        and messages[0].get("role") == "system"
+        and messages[1].get("role") == "user"
+    ):
+        return messages[2:]
+    return list(messages)
+
+
+def _has_conversation(messages: list[dict[str, Any]]) -> bool:
+    """Whether ``messages`` holds a turn the model has not already been told.
+
+    ``False`` for a bare head (a system prompt and a task and nothing else):
+    there is no work to hand back to the model, so a caller treats that as "no
+    conversation to resume from" rather than replaying two messages it already
+    has under a saved step number.
+    """
+    return any(m.get("role") not in ("system", "user") for m in messages)
 
 
 def _head(system_prompt: str | None, task: str) -> list[ChatCompletionMessageParam]:

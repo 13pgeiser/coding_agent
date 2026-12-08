@@ -36,3 +36,6 @@ nuitka-crash-report.xml
 # evidence of what the interrupted run did survives (gitignored like the
 # checkpoint itself; see AGENTS.md / coding_agent/session.py).
 session.json.corrupt-*
+
+# A captured run log kept for analysis (8 MB in this repo).
+fail.txt
