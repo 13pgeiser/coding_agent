@@ -1,16 +1,37 @@
 """Package configuration.
 
 The agent loop talks to a *local* OpenAI-compatible LLM proxy (e.g. vLLM,
-llama.cpp, or text-generation-inference) rather than a real API endpoint.
-Everything the loop needs to reach that proxy lives here so it can be tuned in
-one place.
+llama.cpp, FastFlowLM, or text-generation-inference) rather than a real API
+endpoint. Everything the loop needs to reach that proxy lives here so it can be
+tuned in one place.
 """
+
+import os
 
 from openai import OpenAI
 
+
 # The proxy must be running and reachable here before the agent runs.
-# There is no fallback endpoint and no config file to point elsewhere.
-BASE_URL = "http://localhost:9931/v1"
+#
+# ``OPENAI_BASE_URL`` (the environment variable the OpenAI SDK itself reads)
+# overrides it, so a second engine on another port can be run *without editing
+# this file*: ``OPENAI_BASE_URL=http://localhost:9932/v1 python main.py`` points
+# the whole agent -- the client, discovery, and the "not reachable" message --
+# at that engine, and the compiled binary the same way (a deployment must not
+# need this repository's source to be re-pointed). Without it the address below
+# is used; there is no other fallback and no config file to point elsewhere.
+def _base_url_from_env() -> str:
+    """Return the proxy address: ``OPENAI_BASE_URL`` when set, else the default.
+
+    Read at import time by the client built at the bottom of this module. An
+    unset *or blank* variable falls back to the default: an empty ``base_url``
+    is not a place to reach a proxy, and the SDK treats one as "not set" anyway.
+    """
+    override = (os.environ.get("OPENAI_BASE_URL") or "").strip()
+    return override or "http://localhost:9931/v1"
+
+
+BASE_URL = _base_url_from_env()
 
 # The API key is only required by the SDK; it is ignored by the local proxy.
 API_KEY = "ignored-locally"

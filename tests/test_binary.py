@@ -250,7 +250,10 @@ def test_binary_runs_python_snippets():
 def test_binary_runs_the_agent_against_a_proxy(tmp_path):
     """Discovery, the loop, the console, the checkpoint and the log."""
     with _proxy_on_configured_port() as proxy:
-        result = _run(stdin="say hi\n\n", cwd=tmp_path)
+        # ``--log`` is what makes the binary write ``log.txt`` at all (file
+        # logging is opt-in -- see ``cli.py:parse_args``), so the log assertion
+        # below can only be made by asking for it.
+        result = _run(["--log"], stdin="say hi\n\n", cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip()
     if proxy.stubbed:

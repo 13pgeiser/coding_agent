@@ -24,36 +24,7 @@ _FOLLOWUP_COMMANDS = ("/exit", "/init", "/compact", "/resume")
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-I've tried the coding agent with a new engine:
-* FastFLowLM currently running on http://localhost:9932/v1
-
-The startup fails. Please investigate, fix and commit.
-You may have to put DEFAULT_PROMPT back to None to pass the tests.
-
-──────────────────────────────────────────────────────────────────────── Coding Agent ────────────────────────────────────────────────────────────────────────
-No answered conversation to continue from session.json; this follow-up starts a fresh run.
-Proxy model: qwen4:35b-a3b
-Traceback (most recent call last):
-  File "/home/phoenix/pgeiser/ai/coding_agent/main.py", line 53, in <module>
-    main()
-    ~~~~^^
-  File "/home/phoenix/pgeiser/ai/coding_agent/coding_agent/cli.py", line 498, in main
-    _run_interactively(prompt)
-    ~~~~~~~~~~~~~~~~~~^^^^^^^^
-  File "/home/phoenix/pgeiser/ai/coding_agent/coding_agent/cli.py", line 398, in _run_interactively
-    run_agent(prompt, followups=followups)
-    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/home/phoenix/pgeiser/ai/coding_agent/coding_agent/agent.py", line 601, in run_agent
-    max_context = proxy.resolve_max_context(model)
-  File "/home/phoenix/pgeiser/ai/coding_agent/coding_agent/proxy.py", line 144, in resolve_max_context
-    window = _context_window_for(_select_model(_list_models(), target))
-  File "/home/phoenix/pgeiser/ai/coding_agent/coding_agent/proxy.py", line 128, in _context_window_for
-    raise RuntimeError(
-    ...<2 lines>...
-    )
-RuntimeError: proxy model 'qwen4:35b-a3b' exposes neither 'context_window', 'max_model_len', 'meta.n_ctx' nor 'meta.n_ctx_train'
-"""
+DEFAULT_PROMPT = None
 
 
 def parse_command(line: str) -> str | None:

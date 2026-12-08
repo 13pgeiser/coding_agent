@@ -647,8 +647,9 @@ def run_agent(
                 f"[red]Proxy not reachable at {BASE_URL}[/red] "
                 f"({e.__class__.__name__}: {e}). The agent needs an "
                 f"OpenAI-compatible server running there before it can start "
-                f"(e.g. vLLM / llama.cpp / text-generation-inference); bring one "
-                f"up and try again."
+                f"(e.g. vLLM / llama.cpp / FastFlowLM); bring one up and try "
+                f"again. Running your engine on another port? Set "
+                f"OPENAI_BASE_URL to point the agent at it."
             )
             logger.log(f"proxy not reachable at {BASE_URL}: {e}")
             raise

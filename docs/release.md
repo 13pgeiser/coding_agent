@@ -149,8 +149,10 @@ test that forgot to would otherwise start a full agent run against whatever prox
 happens to be listening on `config.BASE_URL`.
 
 The proxy they talk to is the one on `config.BASE_URL` (`http://localhost:9931/v1`
-by default) -- the binary's address is a compile-time constant, so nothing inside
-it is patched. When nothing listens there the tests stand a minimal
+by default, unless the build-time environment set `OPENAI_BASE_URL`) -- the
+binary's address is a compile-time constant, but it reads `OPENAI_BASE_URL` at
+import like any other process, so a deployment can be re-pointed at another
+engine without rebuilding. When nothing listens there the tests stand a minimal
 OpenAI-compatible stub up on that port themselves; when something already does (a
 development box, where the agent really runs), they use the real proxy, since a
 stub cannot be made to write the checkpoint the resume test needs.

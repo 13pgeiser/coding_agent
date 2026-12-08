@@ -7,7 +7,9 @@ window (in tokens) in a proxy-agnostic way:
 
 * it prefers the OpenAI-standard ``context_window`` field,
 * falls back to the common ``max_model_len`` field,
-* then falls back to llama.cpp's ``meta.n_ctx`` (e.g. ``n_ctx=262144``),
+* then to ``context_length`` (the name FastFlowLM, LM Studio and Ollama-style
+  servers use),
+* then to llama.cpp's ``meta.n_ctx`` (e.g. ``n_ctx=262144``),
 * and finally to ``meta.n_ctx_train``, the model's *trained* window (which
   llama.cpp reports for models loaded with a smaller ``n_ctx``).
 
@@ -89,17 +91,56 @@ def _select_model(models: list, target: str | None):
     return models[0]
 
 
+def _model_extra(model) -> dict:
+    """Return the proxy's own model fields the SDK declared no schema for.
+
+    The SDK's ``Model`` schema is only ``id`` / ``created`` / ``object`` /
+    ``owned_by`` / ``shutdown_date``, so every proxy-specific field a server
+    reports lands in pydantic's ``model_extra`` -- and reading that dict is what
+    makes the discovery work for a field the SDK does not know. Returns an empty
+    dict when the object carries none (the stubs the tests hand in, and any
+    proxy that reports nothing extra).
+    """
+    extra = getattr(model, "model_extra", None)
+    return extra if isinstance(extra, dict) else {}
+
+
+def _context_window_field(model, name: str):
+    """Return one context-window field of ``model``, wherever the proxy put it.
+
+    The field is read as an attribute first (how the SDK exposes a field that is
+    part of its own schema) and then in ``model_extra`` (how a field no schema
+    declares arrives -- see :func:`_model_extra`). ``None`` means the proxy does
+    not report that field at all.
+    """
+    value = getattr(model, name, None)
+    if value is None:
+        value = _model_extra(model).get(name)
+    return value
+
+
 def _context_window_for(model) -> int:
     """Return the context window (in tokens) reported for a single model."""
     # OpenAI-standard field (some proxies / newer API versions expose it).
-    context_window = getattr(model, "context_window", None)
+    context_window = _context_window_field(model, "context_window")
     if context_window is not None:
         return int(context_window)
 
     # ``max_model_len`` is the field vLLM-style proxies use for the same thing.
-    max_model_len = getattr(model, "max_model_len", None)
+    max_model_len = _context_window_field(model, "max_model_len")
     if max_model_len is not None:
         return int(max_model_len)
+
+    # ``context_length`` is the name FastFlowLM (and the LM Studio /
+    # Ollama-style servers it resembles) uses: FastFlowLM reports
+    # ``"context_length": 131072`` for every installed model and nothing else
+    # that names a window, so without this rung the startup aborts with a hard
+    # error instead of discovering the budget. It is checked *after* the two
+    # fields above because it is the least specific name: a model that also
+    # reports one of them is read through those.
+    context_length = _context_window_field(model, "context_length")
+    if context_length is not None:
+        return int(context_length)
 
     # llama.cpp proxies surface the window under ``meta.n_ctx``. ``meta`` is a
     # plain dict when parsed from JSON, but guard for object-like access too.
@@ -127,7 +168,7 @@ def _context_window_for(model) -> int:
 
     raise RuntimeError(
         f"proxy model {model.id!r} exposes neither 'context_window', "
-        f"'max_model_len', 'meta.n_ctx' nor 'meta.n_ctx_train'"
+        f"'max_model_len', 'context_length', 'meta.n_ctx' nor 'meta.n_ctx_train'"
     )
 
 
@@ -135,7 +176,8 @@ def resolve_max_context(model: str | None = None) -> int:
     """Discover the model's context window (in tokens) from the proxy.
 
     Prefers the OpenAI-standard ``context_window`` field, then ``max_model_len``,
-    then falls back to llama.cpp's ``meta.n_ctx``. Reads the value off the configured model
+    then ``context_length`` (FastFlowLM / LM Studio / Ollama-style), then falls
+    back to llama.cpp's ``meta.n_ctx``. Reads the value off the configured model
     (:data:`coding_agent.config.MODEL`, or ``model`` when given) if the proxy
     exposes it, otherwise off the first exposed model -- so it does not have to
     be set in ``config.py:MODEL``.
@@ -163,6 +205,24 @@ def resolve_model(model: str | None = None) -> str:
     return name
 
 
+def _reasoning_advertised(model, name: str) -> bool:
+    """Return whether ``model``'s ``name`` list advertises a reasoning feature.
+
+    The list is read as an attribute first and then out of ``model_extra`` (the
+    same two places every other proxy-specific field is read from -- see
+    :func:`_model_extra`). A name that is not there, or is not a list, answers
+    ``False``: absence is not a denial, and :func:`_reasoning_supported` has a
+    probe to fall back on.
+    """
+    values = getattr(model, name, None)
+    if values is None:
+        values = _model_extra(model).get(name)
+    if not isinstance(values, (list, tuple)):
+        return False
+    reported = {str(value).strip().lower() for value in values}
+    return bool(reported & _REASONING_CAPABILITIES)
+
+
 def _reasoning_supported(model) -> bool:
     """Return whether ``model`` exposes reasoning support.
 
@@ -171,7 +231,11 @@ def _reasoning_supported(model) -> bool:
     (as an attribute, or a ``meta`` dict key), an advertised effort list (see
     :func:`_advertised_efforts` -- the list *is* the advertisement, so a model
     that enumerates its accepted levels supports reasoning even when the proxy
-    does not set an explicit boolean), and otherwise defers to ``False`` --
+    does not set an explicit boolean), a capability / parameter *list* naming a
+    reasoning feature (FastFlowLM reports ``capabilities: ["completion", "tools",
+    "vision", "thinking"]`` and ``supported_parameters: ["tools", "tool_choice",
+    "reasoning"]``, and neither spelling is an effort list -- see
+    :data:`_REASONING_CAPABILITIES`), and otherwise defers to ``False`` --
     sending ``reasoning_effort`` to a model that does not support it is
     unsupported, so silence is the safe default.
     """
@@ -186,7 +250,14 @@ def _reasoning_supported(model) -> bool:
     if isinstance(meta, dict):
         return bool(meta.get("supports_reasoning"))
 
-    return False
+    # No boolean, no effort list: the remaining advertisement a proxy reports is
+    # the *lists* of what the model can do and which request parameters it
+    # accepts. ``thinking`` (FastFlowLM's ``capabilities``) and ``reasoning``
+    # (its ``supported_parameters``) are that advertisement in disguise.
+    return any(
+        _reasoning_advertised(model, name)
+        for name in ("capabilities", "supported_parameters")
+    )
 
 
 def supports_reasoning(model: str | None = None) -> bool:
@@ -209,10 +280,11 @@ def _advertised_efforts(model) -> list | None:
     Proxies that support reasoning effort usually enumerate exactly which
     levels they accept (e.g. vLLM-style
     ``capabilities.reasoning_efforts``); the field lands in the SDK model's
-    ``model_extra`` when it is not part of the SDK's own schema. Returns the
-    list of accepted effort names as reported, else ``None``.
+    ``model_extra`` when it is not part of the SDK's own schema (see
+    :func:`_model_extra`). Returns the list of accepted effort names as reported,
+    else ``None``.
     """
-    extra = getattr(model, "model_extra", None) or {}
+    extra = _model_extra(model)
     caps = extra.get("capabilities")
     efforts = caps.get("reasoning_efforts") if isinstance(caps, dict) else None
     if efforts is None:
@@ -236,6 +308,17 @@ _KNOWN_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 # the template turns out to require an effort (llama.cpp's chat templates raise
 # on an absent one, which fails every completion).
 _KNOBBED_EFFORT = "low"
+
+# The capability / parameter names a proxy uses to advertise that a model
+# reasons: FastFlowLM reports ``"thinking"`` in ``capabilities`` and
+# ``"reasoning"`` in ``supported_parameters``, other servers spell the same
+# thing ``reasoning`` / ``reasoning_effort`` / ``chain_of_thought``. Compared
+# case-insensitively, and only ever against a proxy-reported *list*: an absent
+# list is not a denial, so a model that reports no lists still falls through to
+# the single probe instead of being assumed to have no reasoning switch.
+_REASONING_CAPABILITIES = frozenset(
+    ("reasoning", "thinking", "think", "reasoning_effort", "chain_of_thought")
+)
 
 # How a proxy tells us a ``reasoning_effort`` was rejected. Two shapes are known:
 # the SDK's own 4xx rejection (``reasoning_effort "medium" is not supported by

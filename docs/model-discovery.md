@@ -1,7 +1,19 @@
 # Model discovery
 
 The model the loop requests is **discovered, not hard-coded**, unless you ask
-for a specific one. In `config.py:MODEL`:
+for a specific one. The **address** is discovered the same way, from the
+environment: `config.py:BASE_URL` (`http://localhost:9931/v1`) is the default,
+and `OPENAI_BASE_URL` -- the variable the OpenAI SDK itself reads -- overrides
+it, so pointing the agent (or the compiled binary) at another engine is
+
+```bash
+OPENAI_BASE_URL=http://localhost:9932/v1 python main.py
+```
+
+with no edit and no rebuild (`config.py:_base_url_from_env` is the single place
+that resolves it; an unset *or blank* variable falls back to the default).
+
+In `config.py:MODEL`:
 
 - `None` (the **default**) means *auto-discovery*: the loop asks the proxy which
   model(s) it exposes and uses the **first** one, so it runs against whatever
@@ -21,6 +33,18 @@ resolved model too). The resolved model name is printed to the console as a
 dim `[dim]Proxy[/dim]` status line up front, so you always see which model the
 loop locked onto.
 
+The **context window** is discovered from whichever field the running proxy
+reports, in this order (`proxy.py:_context_window_for`): `context_window`
+(OpenAI-standard), `max_model_len` (vLLM-style), `context_length` (FastFlowLM /
+LM Studio / Ollama-style), llama.cpp's `meta.n_ctx`, and `meta.n_ctx_train` (the
+trained window, for a server started with a smaller `--ctx-size`). Every field
+is read as an attribute *or* out of the model's `model_extra`: the SDK's `Model`
+schema declares only `id` / `created` / `object` / `owned_by` / `shutdown_date`,
+so a proxy-specific name arrives as an extra, and reading only the attribute is
+how a proxy's own field goes unseen (FastFlowLM's `context_length: 131072` used
+to abort the startup with a hard `RuntimeError`). A model reporting **none** of
+the five names is still a hard error -- the budget must be the proxy's real one.
+
 **Reasoning effort** is likewise discovered, not assumed -- and it is *checked
 before it is ever sent*, because a level the model's chat template rejects fails
 *every* completion (i.e. the whole run). `coding_agent/proxy.py:resolve_reasoning_effort`
@@ -33,6 +57,15 @@ returns the level the loop sends, or `None` when no effort may be sent at all:
   against that list -- the preference is used when it is one of them, otherwise
   the model's **strongest advertised effort** (the last entry the proxy lists,
   skipping the `none` sentinel);
+- a model that advertises no effort list but does advertise *reasoning* is still
+  treated as reasoning-capable: FastFlowLM reports
+  `capabilities: ["completion", "tools", "vision", "thinking"]` and
+  `supported_parameters: ["tools", "tool_choice", "reasoning"]`, and neither
+  spelling is an effort list, so the names in
+  `proxy.py:_REASONING_CAPABILITIES` (`reasoning`, `thinking`, `think`,
+  `reasoning_effort`, `chain_of_thought`) are read out of those two lists. A
+  list without any of them is **not** a denial -- the loop falls through to the
+  probe instead of assuming the model has no reasoning switch;
 - a model that advertises **no list** is *probed* instead of being sent the
   preference blind (`proxy.py:probe_reasoning_efforts`): each candidate level is
   sent as a tiny throw-away completion (at most four) and the first one the proxy

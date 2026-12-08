@@ -525,3 +525,116 @@ class TestMaxContextFallback:
             monkeypatch,
         )
         assert proxy.resolve_max_context() == 262144
+
+
+class TestFastFlowLMDiscovery:
+    """The proxies that report neither of the two names the discovery knew.
+
+    FastFlowLM's ``/v1/models`` entry is the case that broke a run at startup::
+
+        {"id": "qwen4:35b-a3b", "object": "model", "owned_by": "FastFlowLM",
+         "backend": "flm", "context_length": 131072,
+         "capabilities": ["completion", "tools", "vision", "thinking"],
+         "supported_parameters": ["tools", "tool_choice", "reasoning"]}
+
+    No ``context_window``, no ``max_model_len``, no ``meta`` -- so
+    ``resolve_max_context`` raised ``RuntimeError`` before a single completion
+    was sent, and the reasoning side of it was blind too: ``supports_reasoning``
+    only knew the vLLM-shaped ``capabilities: {"reasoning_efforts": [...]}``
+    dict, not FastFlowLM's *list* of capability names.
+    """
+
+    def _fastflowlm(self, monkeypatch):
+        monkeypatch.setattr(proxy, "MODEL", None)
+        _client(
+            [
+                _model(
+                    "qwen4:35b-a3b",
+                    owned_by="FastFlowLM",
+                    model_extra={
+                        "backend": "flm",
+                        "device": "npu",
+                        "context_length": 131072,
+                        "capabilities": ["completion", "tools", "vision", "thinking"],
+                        "supported_parameters": ["tools", "tool_choice", "reasoning"],
+                    },
+                )
+            ],
+            monkeypatch,
+        )
+
+    def test_context_length_is_discovered(self, monkeypatch):
+        # ``context_length`` (the field FastFlowLM reports) is now a rung of the
+        # ladder instead of a hard startup error.
+        self._fastflowlm(monkeypatch)
+        assert proxy.resolve_max_context() == 131072
+
+    def test_context_length_read_from_the_attributes_too(self, monkeypatch):
+        # A field arriving as a plain attribute (a stub, or a server whose name
+        # the SDK *does* know) is read exactly the same way as one in the extras.
+        monkeypatch.setattr(proxy, "MODEL", None)
+        _client([_model("flm-model", context_length=8192)], monkeypatch)
+        assert proxy.resolve_max_context() == 8192
+
+    def test_explicit_fields_still_win(self, monkeypatch):
+        # ``context_length`` is the least specific name, so a proxy that reports
+        # one of the more specific fields is still read through that one.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        _client(
+            [
+                _model(
+                    "configured",
+                    max_model_len=196608,
+                    model_extra={"context_length": 131072},
+                )
+            ],
+            monkeypatch,
+        )
+        assert proxy.resolve_max_context() == 196608
+
+    def test_supports_reasoning_from_capability_list(self, monkeypatch):
+        # ``capabilities: [... "thinking" ...]`` is the advertisement.
+        self._fastflowlm(monkeypatch)
+        assert proxy.supports_reasoning() is True
+
+    def test_supports_reasoning_from_supported_parameters(self, monkeypatch):
+        # ``supported_parameters: [... "reasoning" ...]`` is one too, on its own.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        _client(
+            [
+                _model(
+                    "configured",
+                    model_extra={
+                        "capabilities": ["completion", "tools"],
+                        "supported_parameters": ["tools", "tool_choice", "reasoning"],
+                    },
+                )
+            ],
+            monkeypatch,
+        )
+        assert proxy.supports_reasoning() is True
+
+    def test_no_reasoning_capability_stays_false(self, monkeypatch):
+        # A capability list without a reasoning name is *not* an advertisement.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        _client(
+            [
+                _model(
+                    "configured",
+                    model_extra={
+                        "capabilities": ["completion", "tools", "vision"],
+                        "supported_parameters": ["tools", "tool_choice"],
+                    },
+                )
+            ],
+            monkeypatch,
+        )
+        assert proxy.supports_reasoning() is False
+
+    def test_missing_every_window_field_still_raises(self, monkeypatch):
+        # A model that reports no window under *any* of the five names remains a
+        # hard error: the budget must be the proxy's real one, never a guess.
+        monkeypatch.setattr(proxy, "MODEL", "configured")
+        _client([_model("configured", model_extra={"backend": "flm"})], monkeypatch)
+        with pytest.raises(RuntimeError, match="neither"):
+            proxy.resolve_max_context()

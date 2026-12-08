@@ -3,12 +3,27 @@
 The loop talks to a proxy whose **context window** (in tokens) is discovered
 once up front via `coding_agent/proxy.py:resolve_max_context`, which prefers
 the OpenAI-standard `context_window` field, then `max_model_len` (the field
-vLLM-style proxies expose), then llama.cpp's `meta.n_ctx`, and finally
-`meta.n_ctx_train` (the model's *trained* window, which llama.cpp reports for a
-model loaded with a smaller `n_ctx`; the loaded window wins when both are
-present, since that is the budget the server honours). (A model exposing none of
-them is a hard error, not a guessed default -- the budget must be the proxy's
-real one.)
+vLLM-style proxies expose), then `context_length` (the field **FastFlowLM** and
+the LM Studio / Ollama-style servers it resembles expose), then llama.cpp's
+`meta.n_ctx`, and finally `meta.n_ctx_train` (the model's *trained* window,
+which llama.cpp reports for a model loaded with a smaller `n_ctx`; the loaded
+window wins when both are present, since that is the budget the server honours).
+A field is read as an attribute *or* out of the SDK model's `model_extra` — the
+SDK's `Model` schema declares only `id` / `created` / `object` / `owned_by` /
+`shutdown_date`, so every proxy-specific field arrives as an *extra*, and that
+is what makes a name outside the SDK's own vocabulary discoverable at all. (A
+model exposing **none** of the five is still a hard error, not a guessed default
+-- the budget must be the proxy's real one.)
+
+`context_length` was the rung that was missing: FastFlowLM's `/v1/models` entry
+is `{"id": "qwen4:35b-a3b", "owned_by": "FastFlowLM", "backend": "flm",
+"context_length": 131072, "capabilities": ["completion", "tools", "vision",
+"thinking"], "supported_parameters": ["tools", "tool_choice", "reasoning"]}` --
+no `context_window`, no `max_model_len`, no `meta` -- so a run against it aborted
+at startup with `RuntimeError: proxy model 'qwen4:35b-a3b' exposes neither
+...`, before a single completion was sent. It is checked *last* of the three
+top-level names because it is the least specific one: a model that also reports
+`context_window` / `max_model_len` is still read through those.
 
 `config.py:MAX_CONTEXT` is an **upper bound on that discovered window**, not a
 second source for it: the loop uses `min(discovered, MAX_CONTEXT)`, so it can

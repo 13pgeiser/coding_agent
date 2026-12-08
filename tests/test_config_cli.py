@@ -425,3 +425,24 @@ def test_cli_reports_whether_it_runs_from_the_binary(monkeypatch):
 
     monkeypatch.setattr(cli.sys, "argv", ["/opt/bin/coding-agent"])
     assert cli.is_binary() is True
+
+
+def test_base_url_env_override(monkeypatch):
+    """``OPENAI_BASE_URL`` points the agent at another engine without an edit.
+
+    A second server on another port must not need this file edited (and a
+    compiled binary must not need this repository's source either): the SDK
+    reads the same variable, so the agent honours it too.
+    """
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:9932/v1")
+    assert config._base_url_from_env() == "http://localhost:9932/v1"
+    # The module-level constant is the import-time snapshot the client is built
+    # from, so it keeps the configured address; the override is what a
+    # re-imported module (or a fresh process) would use.
+    assert config.BASE_URL
+
+
+def test_base_url_ignores_a_blank_env_override(monkeypatch):
+    # An empty variable is not a place to reach a proxy: fall back, don't break.
+    monkeypatch.setenv("OPENAI_BASE_URL", "   ")
+    assert config._base_url_from_env() == "http://localhost:9931/v1"

@@ -71,7 +71,10 @@ fast and the worst case per step is two attempts of 120 s instead of three of
 `try/except APIConnectionError`: the operator gets a clear
 `Proxy not reachable at http://localhost:9931/v1 …` line naming what to bring
 up, the failure is logged, and the exception is re-raised so the process still
-exits non-zero.
+exits non-zero. The address in that message is `config.BASE_URL`, whatever it
+resolved to -- including an `OPENAI_BASE_URL` override -- so the line always
+names the proxy the run actually tried, and says how to point the agent at
+another one.
 
 **The "waiting for the model" phase is bounded in total, too.** The SDK's
 per-phase timeout only fires *between* stream chunks, so a proxy that keeps

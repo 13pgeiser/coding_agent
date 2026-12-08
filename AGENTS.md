@@ -14,7 +14,7 @@ and where the details live. Each area has its own document under [`docs/`](docs/
 | [docs/sessions.md](docs/sessions.md) | `session.json` checkpoints, replay/resume rules, Ctrl-C abort, follow-ups, step budget & `handover.md` |
 | [docs/robustness.md](docs/robustness.md) | shell/process bounds, proxy timeouts, malformed tool-call arguments, tool-output condensation |
 | [docs/compaction.md](docs/compaction.md) | context window discovery, the budget, the four-rung compaction ladder and its fallbacks |
-| [docs/model-discovery.md](docs/model-discovery.md) | model / context window / reasoning-effort negotiation with the proxy |
+| [docs/model-discovery.md](docs/model-discovery.md) | model / context window / reasoning-effort negotiation with the proxy (`context_window`, `max_model_len`, `context_length`, llama.cpp's `meta.n_ctx`) |
 | [docs/testing.md](docs/testing.md) | the pytest suite, its layout and its conventions |
 | [docs/release.md](docs/release.md) | the Nuitka one-file binary: every flag and what `tests/test_binary.py` checks |
 
@@ -57,15 +57,24 @@ third-party `openai` imports resolve; SDK TypedDicts
 ## Prerequisites (the thing that breaks)
 
 The agent loop calls a **local LLM proxy**, not a real API. It must be running
-and reachable at `http://localhost:9931/v1` before `main.py` runs. There is no
-fallback endpoint and no config file to point elsewhere — the URL is hardcoded
-in `coding_agent/config.py:BASE_URL`. Bring up your own OpenAI-compatible
-server there (vLLM / llama.cpp / text-generation-inference).
+and reachable at `http://localhost:9931/v1` before `main.py` runs. The address
+is set in `coding_agent/config.py:BASE_URL`, and `OPENAI_BASE_URL` (the
+environment variable the OpenAI SDK itself reads) overrides it — so a second
+engine on another port needs no edit and no rebuild:
+
+```bash
+OPENAI_BASE_URL=http://localhost:9932/v1 python main.py   # or ./dist/coding-agent
+```
+
+There is no other fallback and no config file to point elsewhere. Bring up your
+own OpenAI-compatible server (vLLM / llama.cpp / FastFlowLM /
+text-generation-inference).
 
 If the proxy is not up, the startup discovery catches the SDK's
 `APIConnectionError` and prints a clear `Proxy not reachable at
-http://localhost:9931/v1` message naming what to bring up before the run aborts,
-instead of dumping a raw SDK traceback. Every proxy request is explicitly
+http://localhost:9931/v1` message naming what to bring up (and how to point the
+agent elsewhere) before the run aborts, instead of dumping a raw SDK traceback.
+Every proxy request is explicitly
 bounded — `config.TIMEOUT` (120 s per request phase), `config.MAX_RETRIES` (1),
 `config.STREAM_TIMEOUT` (1800 s *total* bound on one streamed completion; the
 SDK's per-phase timeout only fires between chunks) — see
