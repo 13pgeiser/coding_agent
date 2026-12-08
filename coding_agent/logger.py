@@ -50,6 +50,24 @@ _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 # path) is sticky instead of silently falling back to ``config.py:LOG_FILE``.
 _configured_path: str | None = None
 
+# Whether file logging is enabled at all. It is *off* by default: the log file
+# is only written when logging is explicitly enabled (the ``--log`` command-line
+# flag, or an explicit :func:`enable_logging` call -- e.g. by the tests, which
+# point the logger at a temp path with :func:`setup_logging`).
+_enabled: bool = False
+
+
+def enable_logging(enabled: bool = True) -> None:
+    """Turn file logging on (or off). Disabled means ``log``/``log_exception``
+    are no-ops and nothing is ever appended to ``log.txt``."""
+    global _enabled
+    _enabled = enabled
+
+
+def is_logging_enabled() -> bool:
+    """Whether file logging is currently enabled."""
+    return _enabled
+
 
 def setup_logging(log_file: str | None = None) -> logging.Logger:
     """Configure (or re-target) the file-backed agent logger and return it.
@@ -65,6 +83,10 @@ def setup_logging(log_file: str | None = None) -> logging.Logger:
         _configured_path = os.path.abspath(log_file)
     elif _configured_path is None:
         _configured_path = os.path.abspath(LOG_FILE)
+    # An explicit target means the caller wants logging (tests retarget to a
+    # temp file); enable it so the log calls actually write.
+    global _enabled
+    _enabled = True
     path = _configured_path
     logger = logging.getLogger(_LOGGER_NAME)
     logger.setLevel(logging.DEBUG)
@@ -88,7 +110,13 @@ def get_logger() -> logging.Logger:
 
 
 def log(message: str, level: int = logging.INFO) -> None:
-    """Append ``message`` (uncapped) to the log at ``level``."""
+    """Append ``message`` (uncapped) to the log at ``level``.
+
+    A no-op while logging is disabled (the default until ``--log`` or
+    :func:`enable_logging` turns it on).
+    """
+    if not _enabled:
+        return
     setup_logging().log(level, message)
 
 
@@ -98,6 +126,8 @@ def log_exception(
     level: int = logging.ERROR,
 ) -> None:
     """Append ``message`` plus the full traceback of ``exception`` (if any)."""
+    if not _enabled:
+        return
     setup_logging().log(level, message, exc_info=exception)
 
 
@@ -118,6 +148,8 @@ def install_excepthook() -> None:
         tb: types.TracebackType | None,
     ) -> None:
         try:
+            if not _enabled:
+                return
             if exc_type is KeyboardInterrupt:
                 log("session interrupted by the user (KeyboardInterrupt)")
             else:

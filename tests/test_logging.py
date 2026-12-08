@@ -2,15 +2,41 @@
 
 The logger appends everything the agent does -- including exceptions with
 their full tracebacks -- to ``config.py:LOG_FILE`` (``log.txt``, gitignored).
-These tests point the logger at ``tmp_path`` files so the suite never touches
-the real log.
+File logging is opt-in (``--log`` / ``enable_logging``); these tests point the
+logger at ``tmp_path`` files so the suite never touches the real log, and the
+``restore_logger`` fixture restores the shared state afterwards.
 """
 
 import logging
 import sys
 from pathlib import Path
 
+import pytest
+
 from coding_agent import config, logger
+
+
+@pytest.fixture(autouse=True)
+def restore_logger():
+    """Undo whatever a test does to the shared logger state (enable + handler).
+
+    The logger is process-level state; without restoring it, an enabled log
+    (or a handler pointed at a tmp file) would leak into later tests.
+    """
+    original_enabled = logger.is_logging_enabled()
+    original_path = logger._configured_path
+    original_handlers = list(
+        logger.get_logger.__globals__["logging"].getLogger("coding_agent").handlers
+    )
+    yield
+    log = logger.logging.getLogger("coding_agent")
+    for handler in list(log.handlers):
+        log.removeHandler(handler)
+        handler.close()
+    for handler in original_handlers:
+        log.addHandler(handler)
+    logger._configured_path = original_path
+    logger.enable_logging(original_enabled)
 
 
 def _entries(path):
@@ -19,6 +45,25 @@ def _entries(path):
 
 def test_default_log_file_is_the_gitignored_one():
     assert config.LOG_FILE == "log.txt"
+
+
+def test_logging_is_disabled_by_default(tmp_path, monkeypatch):
+    """Without an explicit enable (``--log``), nothing is appended anywhere."""
+    monkeypatch.setattr(config, "LOG_FILE", str(tmp_path / "log.txt"))
+    logger.enable_logging(False)
+    logger._configured_path = None
+    logger.log("should not be logged")
+    logger.log_exception("should not be logged either")
+    assert not (tmp_path / "log.txt").exists()
+
+
+def test_enable_logging_turns_it_on(tmp_path):
+    log_file = str(tmp_path / "log.txt")
+    logger.setup_logging(log_file)  # an explicit target enables logging
+    assert logger.is_logging_enabled()
+    logger.enable_logging(False)
+    logger.log("suppressed")
+    assert "suppressed" not in _entries(log_file)
 
 
 def test_setup_logging_appends_uncapped(tmp_path):

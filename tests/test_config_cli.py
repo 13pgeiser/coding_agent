@@ -235,6 +235,40 @@ def test_parse_args_prompt():
     assert cli.parse_args([]).prompt is None
 
 
+def test_parse_args_log_flag():
+    """``--log`` explicitly enables the log.txt file logging."""
+    assert cli.parse_args(["--log"]).log is True
+    assert cli.parse_args([]).log is False
+
+
+def test_main_log_flag_enables_logging(monkeypatch):
+    """``main(["--log", ...])`` turns the file logging on before the run."""
+    from coding_agent import logger
+
+    captured = _stub_run_agent(monkeypatch)
+    monkeypatch.setattr(logger, "install_excepthook", lambda: None)
+    monkeypatch.setattr(logger, "log", lambda *a, **k: None)
+    monkeypatch.setattr(logger, "setup_logging", lambda *a, **k: None)
+
+    cli.main(["--log", "--prompt=do it"])
+
+    assert logger.is_logging_enabled() is True
+    logger.enable_logging(False)  # undo the global enable for later tests
+    assert len(captured["calls"]) == 1
+
+
+def test_main_without_log_flag_keeps_logging_disabled(monkeypatch):
+    """Without ``--log`` the logger stays disabled: nothing is logged."""
+    from coding_agent import logger
+
+    monkeypatch.setattr(logger, "install_excepthook", lambda: None)
+    monkeypatch.setattr(logger, "log", lambda *a, **k: None)
+    monkeypatch.setattr(logger, "setup_logging", lambda *a, **k: None)
+    _stub_run_agent(monkeypatch)
+    cli.main(["--prompt=do it"])
+    assert logger.is_logging_enabled() is False
+
+
 def test_main_prompt_argument_runs_once_and_exits(monkeypatch, capsys):
     """``--prompt`` runs the agent on it and exits: no follow-up loop."""
     captured = _stub_run_agent(monkeypatch)

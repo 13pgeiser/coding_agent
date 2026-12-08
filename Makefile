@@ -33,8 +33,9 @@ $(VENV)/bin/python:
 	./$(VENV)/bin/pip install -r requirements-dev.txt
 
 # Run the agent. The venv is built on demand as a prerequisite above.
+# ``--log`` explicitly enables the uncapped ``log.txt`` logging for the run.
 run: $(VENV)/bin/python
-	./$(VENV)/bin/python main.py
+	./$(VENV)/bin/python main.py --log
 
 # Lint and format-check the codebase with ruff. Ruff is a dev-only dependency
 # (see requirements-dev.txt); it is installed when the venv is created above.

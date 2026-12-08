@@ -69,6 +69,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--log",
+        action="store_true",
+        help=(
+            "explicitly enable file logging: everything is appended to "
+            f"{config.LOG_FILE} (uncapped). Without it no log file is written."
+        ),
+    )
+    parser.add_argument(
         "--prompt",
         default=None,
         help=(
@@ -410,13 +418,18 @@ def main(argv: list[str] | None = None) -> None:
     # cannot catch) is appended to the log with its full traceback before the
     # interpreter exits.
     logger.install_excepthook()
-    logger.setup_logging()
-    logger.log(f"session starting (cwd={os.getcwd()})")
 
     # ``argv=None`` means "read the real command line" (``sys.argv[1:]``); an
     # explicit list is the caller's (a test's) own. Without this, a bare
     # ``main()`` would parse whatever the test runner passed as its arguments.
     args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    # ``--log`` explicitly turns the uncapped ``log.txt`` logging on; without it
+    # the logger stays disabled and nothing is appended to the log file.
+    if args.log:
+        logger.enable_logging(True)
+        logger.setup_logging()
+        logger.log(f"session starting (cwd={os.getcwd()})")
     if args.prompt is not None:
         # ``--prompt`` was passed: run on it verbatim and exit when the answer
         # is in -- the pre-argument behaviour, no interactive prompt and no

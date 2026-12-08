@@ -1,5 +1,11 @@
 # Logging
 
+File logging is **opt-in**: it is only written when the agent is started with
+the `--log` flag (`main.py --log` -- which `make run` always passes), or when
+`logger.enable_logging()` is called explicitly (the tests do this when they
+retarget the logger). Without it, `log` / `log_exception` are no-ops and no log
+file is created.
+
 Everything going on is appended to `log.txt` (`config.py:LOG_FILE`, resolved
 against the working directory). The log is gitignored, append-only, and
 **uncapped and unrotated**: unlike the console -- which line-caps tool output --
