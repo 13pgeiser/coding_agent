@@ -6,7 +6,9 @@ definition. When ``DEFAULT_PROMPT`` is ``None``, the prompt is read
 interactively from the terminal at startup -- and the interactive prompt
 understands the commands ``/exit`` (quit), ``/compact`` (force compaction
 of the resumed conversation) and ``/resume`` (play ``session.json``), see
-:func:`parse_command` and :func:`read_interactive_command`.
+:func:`parse_command` and :func:`read_interactive_command`. While a prompt is
+being typed, Ctrl-C discards the line and brings the prompt back (a Ctrl-C on
+an empty first prompt line quits -- see :func:`_interrupted_input`).
 """
 
 import argparse
@@ -77,6 +79,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+class _PromptInterrupted(Exception):
+    """Ctrl-C at an interactive prompt with nothing typed yet.
+
+    Raised by :func:`_interrupted_input` when Ctrl-C lands while the prompt is
+    still empty -- there is no half-typed line to bring back. A Ctrl-C with
+    something typed is swallowed there instead and simply re-asks the prompt.
+    What the caller does with the exception differs: at the first prompt it is
+    the session's quit gesture (see :func:`read_interactive_prompt`), at the
+    follow-up prompt it just asks again (see :func:`read_followup_prompt`).
+    """
+
+
+def _interrupted_input(prompt_text: str) -> str:
+    """Read one line; a Ctrl-C discards the line and brings the prompt back.
+
+    ``input()`` raises :exc:`EOFError` on Ctrl-D (an end of input: the caller
+    treats that as "nothing typed") but :exc:`KeyboardInterrupt` on Ctrl-C.
+    At an *interactive* prompt Ctrl-C means "bring the prompt back" rather
+    than "end the session", so it is caught here and raised to the caller as
+    :exc:`_PromptInterrupted`, which decides what the interrupt means at that
+    prompt (quit at the first prompt, ask again at the follow-up prompt).
+    """
+    try:
+        return input(prompt_text)
+    except KeyboardInterrupt:
+        print()  # leave the half-typed line behind, like a shell does
+        raise _PromptInterrupted from None
+
+
 def read_interactive_command() -> tuple[str | None, str]:
     """Read one command line at the ``Prompt>`` prompt.
 
@@ -94,6 +125,12 @@ def read_interactive_command() -> tuple[str | None, str]:
         line = input("Prompt> ")
     except EOFError:
         return None, ""
+    except KeyboardInterrupt:
+        # Ctrl-C on the (empty) first prompt line is the quit gesture, like
+        # it is in :func:`read_interactive_prompt` -- exit cleanly, no traceback.
+        logger.log("session exited by the user (Ctrl-C at prompt)")
+        print("Exiting.")
+        raise SystemExit(0) from None
     return parse_command(line), line
 
 
@@ -111,16 +148,39 @@ def read_interactive_prompt(first_line: str = "") -> str:
     ``first_line`` is a line that was already read (the command line that
     turned out not to be a command -- see :func:`read_interactive_command`);
     it is the first line of the prompt and is never re-read from stdin.
+
+    **Ctrl-C at the prompt.** Ctrl-C brings the prompt back (see
+    :func:`_interrupted_input`): the line being typed is discarded and the
+    prompt is asked again, so a half-typed or misread prompt can be corrected
+    -- or extra information added -- without ending the session. A Ctrl-C
+    while the prompt is still *empty* (the first ``Prompt>`` line, nothing
+    typed yet, so there is nothing to bring back) is the quit gesture and
+    exits cleanly, exactly as an empty prompt line or Ctrl-D does.
     """
     lines: list[str] = [first_line] if first_line.strip() else []
     while True:
         try:
-            line = input("> " if lines else "Prompt> ")
+            line = _interrupted_input("> " if lines else "Prompt> ")
         except EOFError:
-            break
+            break  # Ctrl-D / piped input running out: submit what is there
+        except _PromptInterrupted:
+            # Ctrl-C on an empty prompt (nothing typed, nothing to bring
+            # back) is the quit gesture; with lines already typed it is a
+            # correction: bring the prompt back and let the user retype.
+            if not lines:
+                logger.log("session exited by the user (Ctrl-C at prompt)")
+                print("Exiting.")
+                raise SystemExit(0) from None
+            logger.log("prompt input interrupted by the user (Ctrl-C)")
+            print("[dim]Interrupted -- type the rest of the prompt.[/dim]")
+            continue
         if not line.strip():
             break
         lines.append(line)
+    prompt = "\n".join(lines).strip()
+    if not prompt:
+        print("No prompt provided; exiting.", file=sys.stderr)
+        raise SystemExit(1)
     prompt = "\n".join(lines).strip()
     if not prompt:
         print("No prompt provided; exiting.", file=sys.stderr)
@@ -255,7 +315,10 @@ def read_followup_prompt(previous: str) -> str | None:
     line that submits the first prompt does for :func:`read_interactive_prompt`.
     The commands understood here are ``/exit`` (quit) and -- as at startup --
     ``/compact`` / ``/resume`` (run the agent on the checkpoint, which by now
-    holds the conversation that was just answered).
+    holds the conversation that was just answered). A Ctrl-C likewise brings
+    the follow-up prompt back without ending the session (see
+    :func:`_interrupted_input`): an *empty* answer is what ends the session
+    here, so a Ctrl-C must only ever re-ask; Ctrl-D still ends it.
     """
     print()
     print(f"[dim]Previous prompt: {previous!r}[/dim]")
@@ -268,18 +331,26 @@ def read_followup_prompt(previous: str) -> str | None:
         + ", ".join(_FOLLOWUP_COMMANDS)
         + " (a command replaces the follow-up run)."
     )
-    try:
-        line = input("Follow-up> ")
-    except EOFError:
-        return None
-    command = parse_command(line)
-    if command in ("/compact", "/resume"):
-        return command
-    if command == "/exit":
-        return None
-    if not line.strip():
-        return None
-    return line.strip()
+    while True:
+        try:
+            line = _interrupted_input("Follow-up> ")
+        except EOFError:
+            return None
+        except _PromptInterrupted:
+            # Ctrl-C: bring the prompt back, do not end the session (an empty
+            # answer is what ends the session here, so a Ctrl-C must only
+            # re-ask, never quit).
+            logger.log("follow-up prompt interrupted by the user (Ctrl-C)")
+            print("[dim]Interrupted -- ask for the follow-up again.[/dim]")
+            continue
+        command = parse_command(line)
+        if command in ("/compact", "/resume"):
+            return command
+        if command == "/exit":
+            return None
+        if not line.strip():
+            return None
+        return line.strip()
 
 
 def _run_interactively(initial_prompt: str) -> None:

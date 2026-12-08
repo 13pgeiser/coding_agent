@@ -71,6 +71,28 @@ def _typed_input(monkeypatch, lines):
     monkeypatch.setattr("builtins.input", lambda *a, **k: next(it, ""))
 
 
+def _interrupting_input(monkeypatch, lines, at):
+    """Patch ``input`` so the call indexed ``at`` raises ``KeyboardInterrupt``.
+
+    ``lines`` are the lines the other calls return (indexed over *all* calls,
+    the interrupted one included); the interrupted call itself raises instead
+    of returning, as Ctrl-C makes the real ``input()`` do.
+    Returns the call counter so a test can assert how often ``input`` was asked.
+    """
+    it = iter(lines)
+    calls = {"n": 0}
+
+    def input_stub(*a, **k):
+        i = calls["n"]
+        calls["n"] += 1
+        if i == at:
+            raise KeyboardInterrupt
+        return next(it)
+
+    monkeypatch.setattr("builtins.input", input_stub)
+    return calls
+
+
 def _stub_run_agent(monkeypatch):
     captured = {"calls": []}
 
@@ -290,6 +312,45 @@ def test_read_followup_prompt_commands(monkeypatch):
     assert cli.read_followup_prompt("p") is None  # /exit
     assert cli.read_followup_prompt("p") == "/compact"
     assert cli.read_followup_prompt("p") == "text"
+
+
+def test_read_interactive_prompt_ctrl_c_brings_the_prompt_back(monkeypatch, capsys):
+    """Ctrl-C discards the line being typed and asks for it again."""
+    # The first line is typed, then the continuation is interrupted; the
+    # corrected continuation follows. The typed line is kept (it was not the
+    # one interrupted), so the prompt is both lines -- the interrupt only
+    # costs the half-typed line being typed when it landed.
+    calls = _interrupting_input(monkeypatch, ["first", "second", ""], 1)
+    assert cli.read_interactive_prompt() == "first\nsecond"
+    assert calls["n"] == 4  # Prompt>, "> ", interrupted "> ", final "> "
+    out = capsys.readouterr().out
+    assert "type the rest of the prompt" in out
+
+
+def test_read_interactive_prompt_ctrl_c_keeps_earlier_lines(monkeypatch):
+    """A Ctrl-C on a continuation line keeps the lines typed before it."""
+    # First line typed, continuation line interrupted, third line typed.
+    _interrupting_input(monkeypatch, ["first", "second", ""], 1)
+    assert cli.read_interactive_prompt() == "first\nsecond"
+
+
+def test_read_interactive_prompt_ctrl_c_on_empty_prompt_exits(monkeypatch, capsys):
+    """Ctrl-C on an empty first prompt line quits, exactly as Ctrl-D does."""
+    calls = _interrupting_input(monkeypatch, [], 0)
+    with pytest.raises(SystemExit) as exc:
+        cli.read_interactive_prompt()
+    assert exc.value.code == 0
+    assert calls["n"] == 1  # asked once, then quit -- no second prompt
+    assert "Exiting." in capsys.readouterr().out
+
+
+def test_read_followup_prompt_ctrl_c_brings_the_prompt_back(monkeypatch, capsys):
+    """Ctrl-C at the follow-up prompt asks again; it never ends the session."""
+    # Interrupted follow-up prompt, then the typed follow-up.
+    calls = _interrupting_input(monkeypatch, ["refine it"], 0)
+    assert cli.read_followup_prompt("do it") == "refine it"
+    assert calls["n"] == 2  # Follow-up>, interrupted Follow-up>
+    assert "ask for the follow-up again" in capsys.readouterr().out
 
 
 def test_main_interactive_removes_kept_checkpoint_on_exit(monkeypatch, tmp_path):
