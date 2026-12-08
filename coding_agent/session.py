@@ -73,6 +73,7 @@ __all__ = [
     "replay_messages",
     "resume_state",
     "save_session",
+    "step_of",
     "task_changed",
 ]
 
@@ -479,6 +480,21 @@ def _move_aside(path: str) -> str:
             )
         return f"could not set it aside ({e}); it was removed instead"
     return f"moved to {aside}"
+
+
+def step_of(value: object) -> int:
+    """Return the checkpoint's step as a non-negative ``int``.
+
+    Public alias of :func:`_step_of`, used by callers that read a checkpoint
+    without resuming it (the follow-up path in ``agent.py``, which continues an
+    answered conversation and so needs its step number too, but not its
+    "interrupted run" story).
+
+    Raises :class:`ValueError` for anything that is not a step number (a
+    truncated or hand-edited file): the caller quarantines the checkpoint rather
+    than resuming at a nonsense step.
+    """
+    return _step_of(value)
 
 
 def _step_of(value: object) -> int:

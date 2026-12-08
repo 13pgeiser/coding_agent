@@ -320,9 +320,20 @@ def run_agent(
     which is how the cli decides to ask again instead of exiting.
 
     A run with a follow-up slot does **not** remove its checkpoint on a clean
-    finish: the answered conversation is what the next run has to replay, or the
+    finish: the answered conversation is what the *next* run replays, or the
     follow-up would reach the model without the context it refines (a finished
     run only removes the file when no follow-up can come -- ``followups is None``).
+
+    **A follow-up continues the conversation, it does not restart the tool.** The
+    checkpoint a run with a follow-up slot finds is *not* the interrupted run of
+    a previous start -- it is the conversation the previous run of *this* session
+    just answered, kept deliberately (see above). So this run does **not** resume
+    from it: it continues the answered conversation (the checkpoint's turns are
+    replayed, with the follow-up as the task the model is asked) and it starts at
+    the **last** step of that conversation rather than at the step number the
+    checkpoint happens to carry. Resuming here was the bug: the tool "resumed" a
+    session nobody had interrupted, re-entered an interrupted-looking step, and
+    told the operator about a run that had never gone wrong.
 
     **Session resuming.** After every assistant turn and every tool result the
     conversation state (task, current step, full message history) is
@@ -396,12 +407,29 @@ def run_agent(
     console = Console()
     console.rule("[b]Coding Agent[/b]", style="bold blue")
 
+    # A run that is *asked* for a follow-up (the interactive loop, see
+    # ``coding_agent.cli:_run_interactively``) continues a conversation this
+    # session has already answered -- it is not a restart of an interrupted one.
+    # The checkpoint it finds is the conversation the previous run of this
+    # session answered and deliberately kept (see the docstring), so the "the
+    # previous run did not finish" resume does not apply: the follow-up continues
+    # that conversation (its turns are replayed, the follow-up is the task the
+    # model is asked) instead of re-entering the step of a run that was never
+    # interrupted.
+    continue_conversation = followups is not None
+    # Whether the previous run's handover notes are still relevant to this run.
+    # They are the work log of the run that lost its step, so they are only worth
+    # delivering when this run is a *successor* of that run: a follow-up continues
+    # the conversation the notes belong to, and a handover for a run that was
+    # never interrupted would only confuse the model (and the console).
+    wants_handover = resume and not continue_conversation
+
     # The previous run's handover, if it left one. Read *here*, before the
     # resume below: the notes are what the run before this one did, and they are
     # worth delivering even when its checkpoint could not be resumed from (a
     # corrupt file is quarantined, a head-only one holds no conversation) -- in
     # that case they are the only record of the work that was lost.
-    incoming_handover = "" if not resume else read_handover(steps.handover_file)
+    incoming_handover = read_handover(steps.handover_file) if wants_handover else ""
 
     # Session resuming: a checkpoint left behind by an earlier run means that
     # run went wrong, so replay its conversation and continue at the step it
@@ -413,7 +441,38 @@ def run_agent(
         {"role": "user", "content": task},
     ]
     start_step = 0
-    if resume:
+    if continue_conversation:
+        # A follow-up run: the checkpoint holds the conversation this session
+        # already answered, so it is *continued*, not resumed -- no "the previous
+        # run did not finish" story, no re-entering of an interrupted step. The
+        # saved turns are replayed verbatim (the model has to see what it did) and
+        # the follow-up is delivered as the task of that conversation.
+        try:
+            saved = session.load_session(session_file)
+        except OSError as e:  # pragma: no cover - defensive
+            saved = None
+            logger.log(f"the answered conversation could not be read ({e})")
+        if saved is None:
+            # Nothing to continue (no checkpoint at all, or one that cannot be
+            # read): the follow-up simply starts a fresh run on its own task.
+            logger.log(
+                f"no answered conversation to continue from {session_file}; the "
+                "follow-up starts a fresh run"
+            )
+            console.print(
+                f"[dim]No answered conversation to continue from "
+                f"{session_file}; this follow-up starts a fresh run.[/dim]"
+            )
+        else:
+            # The checkpoint is read as a conversation, not as a resume point:
+            # ``_continued_messages`` rebuilds it with this run's head and the
+            # follow-up appended, and the step the loop re-enters is the *last*
+            # step of that conversation (nothing was interrupted, so there is no
+            # step to re-enter).
+            messages, start_step = _continued_messages(
+                saved, task, session_file, console=console
+            )
+    elif resume:
         try:
             saved = session.resume_state(session_file, task)
         except session.NoSession as e:
@@ -1242,6 +1301,105 @@ def _abort_resume_step(messages: list, step: int, assistant_step: int) -> int:
         del messages[i:]
         return step
     return step
+
+
+def _continued_messages(
+    state: Mapping[str, object],
+    task: str,
+    session_file: str,
+    *,
+    console: Console,
+) -> tuple[list[ChatCompletionMessageParam], int]:
+    """Rebuild an answered conversation for a follow-up run.
+
+    Returns ``(messages, start_step)``: the history to send (the saved turns with
+    *this* run's head, and the follow-up appended as the task the model is asked
+    now) and the step the loop starts at -- the **last** step of that conversation,
+    because nothing was interrupted: there is no half-finished step to re-enter,
+    and re-entering the checkpoint's step number (what a resume does) would re-run
+    a step the previous run had already completed.
+
+    This is the follow-up's path (``run_agent(..., followups=...)``); a run that
+    *restarts* the tool uses :func:`coding_agent.session.resume_state` instead --
+    see the module docstring and the ``run_agent`` docstring.
+    """
+    raw = state.get("messages") if isinstance(state, Mapping) else None
+    replayed, has_conversation = session.replay_messages(raw, task=task)
+    if not has_conversation:
+        # The checkpoint holds no conversation worth replaying (head only, or a
+        # handful of turns): continuing it would hand the model the same two
+        # messages it already has, so the follow-up starts fresh instead.
+        return [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": task},
+        ], 0
+    # The saved turns are replayed verbatim, but the *head* is this conversation's
+    # own: the follow-up continues the prompt the checkpoint was taken on, so the
+    # replayed history keeps that prompt as its task (``replay_messages`` would
+    # otherwise put the follow-up in the head *and* as an appended turn). The
+    # follow-up is then appended at the end of the answered block -- after what
+    # the model did, which is where "please do X on top of it" belongs.
+    saved_task = state.get("task")
+    head_task = saved_task if isinstance(saved_task, str) and saved_task else task
+    # ``replay_messages`` rebuilt the history as ``[this run's head, *saved]``;
+    # the saved part still carries the checkpoint's own two-message head (its
+    # system prompt + its task), which is dropped here -- the head below is this
+    # conversation's own, and the saved turns follow it verbatim.
+    saved = replayed[2:]
+    if len(saved) >= 2 and all(
+        isinstance(m, Mapping) and m.get("role") in ("system", "user")
+        for m in saved[:2]
+    ):
+        saved = saved[2:]
+    messages: list[ChatCompletionMessageParam] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": head_task},
+        *saved,
+    ]
+    # The follow-up is the task of this run, and the conversation it continues
+    # carries the *previous* prompt -- so the follow-up is appended as its own
+    # user turn at the very **end** of the answered conversation (the model has
+    # already done the work the previous prompt asked for; the follow-up is what
+    # to do *on top of it*). ``_append_prompt`` would insert it before the
+    # trailing assistant/tool block (the resume's invariant), which is not where
+    # a follow-up belongs, so the turn is appended directly here -- and a user
+    # turn at the end can never orphan a tool result.
+    if task not in _message_texts(messages):
+        messages.append(
+            cast(ChatCompletionMessageParam, {"role": "user", "content": task})
+        )
+        logger.log(
+            f"follow-up run: the follow-up prompt was appended to the answered "
+            f"conversation as a user turn ({len(messages)} messages)"
+        )
+    console.print(
+        f"[dim]Continuing the conversation of [b]{session_file}[/b]: "
+        f"{len(messages)} message(s) replayed, the follow-up appended as the "
+        f"task of this run.[/dim]"
+    )
+    logger.log(
+        f"follow-up run: continuing the answered conversation of "
+        f"{session_file} ({len(messages)} messages), starting at step "
+        f"{_saved_step(state) + 1}"
+    )
+    # Hand the answered conversation to the model again, and record it doing so
+    # (exactly as a resume does), so ``log.txt`` shows what the follow-up run
+    # really works from.
+    _log_replayed_messages(messages)
+    return messages, _saved_step(state)
+
+
+def _saved_step(state: Mapping[str, object]) -> int:
+    """The step number a checkpoint's ``step`` field carries (0 when unusable).
+
+    A checkpoint a follow-up continues is read for its *conversation*, so an
+    unusable step number is not a reason to give up on it: it falls back to 0 and
+    the run simply starts at its first step.
+    """
+    try:
+        return session.step_of(state.get("step"))
+    except ValueError:
+        return 0
 
 
 def _message_texts(messages: list) -> set[str]:

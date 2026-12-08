@@ -105,6 +105,159 @@ def test_finished_run_removes_checkpoint_without_followups(session_path, monkeyp
     assert not os.path.exists(session_path)
 
 
+def _answered_conversation(path, *, task="original task", step=3):
+    """Write a checkpoint of a *finished* conversation (answer + its turns).
+
+    The shape a follow-up run finds: the conversation the previous run answered
+    (system prompt, task, an assistant turn with a tool call and its result, and
+    the final answer), checkpointed on the last step of that conversation.
+    """
+    from coding_agent import session
+
+    messages: list = [
+        {"role": "system", "content": "an old system prompt"},
+        {"role": "user", "content": task},
+        {
+            "role": "assistant",
+            "content": "working",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "run_shell", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        _message(tool_calls=[], content="All done."),
+    ]
+    session.save_session(path, task=task, step=step, messages=messages)
+
+
+def test_followup_continues_the_answered_conversation(session_path, monkeypatch):
+    """A follow-up run *continues* the kept conversation, it does not resume.
+
+    The reported bug: after an answer the follow-up prompt reached the model as
+    a *resume* of the answered conversation -- "Resuming ... the previous run
+    did not finish ... continuing at step N" -- and the follow-up itself never
+    reached the model as the task of that conversation (the request to commit
+    did not happen). The continuation replays the answered turns, keeps the
+    conversation's own prompt as its head, and appends the follow-up as the
+    user turn the model is asked.
+    """
+    _answered_conversation(session_path)
+    seen: dict = {}
+
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
+        seen["sent"] = json.loads(json.dumps(messages, default=str))
+        return _message(tool_calls=[], content="Committed."), "", None
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    followups: list = []
+    run_agent("Please commit your changes!", followups=followups)
+
+    assert followups == [""]
+    sent = seen["sent"]
+    # The conversation's own prompt is the head (not the follow-up, and not a
+    # duplicate head from the checkpoint's saved turns).
+    assert sent[1]["content"] == "original task"
+    # The answered turns are replayed verbatim ...
+    assert [m["role"] for m in sent] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    assert sent[2]["content"] == "working"
+    assert sent[3]["content"] == "ok"
+    # ... and the follow-up is the task appended *after* what the model did, so
+    # it reaches the model as the thing to do now (the commit request).
+    assert sent[-1]["role"] == "user"
+    assert sent[-1]["content"] == "Please commit your changes!"
+
+
+def test_followup_run_does_not_report_a_resume(session_path, capsys, monkeypatch):
+    """A follow-up run says it is *continuing* -- never "Resuming".
+
+    The resume wording belongs to a checkpoint left behind by a run that went
+    wrong; a follow-up continues the conversation the previous run of this
+    session answered, so the console must not tell the operator that the
+    previous run did not finish.
+    """
+    _answered_conversation(session_path)
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
+
+    run_agent("refine it", followups=[])
+    out = capsys.readouterr().out
+    assert "Resuming" not in out
+    assert "did not finish" not in out
+    assert "Continuing the conversation" in out
+
+
+def test_followup_starts_fresh_without_a_checkpoint(session_path, capsys, monkeypatch):
+    """A follow-up with no checkpoint to continue simply starts a fresh run.
+
+    (The finished run keeps its checkpoint -- a follow-up slot is still open --
+    so what this asserts is the *history*: the run starts from the bare head,
+    with no saved turns replayed.)
+    """
+    _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])
+
+    seen: dict = {}
+
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
+        seen["sent"] = json.loads(json.dumps(messages, default=str))
+        return _message(tool_calls=[], content="Done."), "", None
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    run_agent("a fresh task", followups=[])
+    out = capsys.readouterr().out
+    assert "No answered conversation to continue" in out
+    # A fresh head: the system prompt + this run's task, nothing replayed.
+    assert [m["role"] for m in seen["sent"]] == ["system", "user"]
+    assert seen["sent"][1]["content"] == "a fresh task"
+
+
+def test_followup_continuation_starts_at_the_last_step(session_path, monkeypatch):
+    """The continued run starts at the conversation's last step, not an
+    interrupted-looking one: a run that resumes would re-enter step ``step``
+    (the checkpoint's number) and re-run a step that already completed."""
+    _answered_conversation(session_path, step=7)
+    seen: dict = {}
+
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
+        seen["step_no"] = step_no
+        return _message(tool_calls=[], content="Done."), "", None
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    run_agent("follow-up", followups=[])
+    # The loop re-enters the *saved* step (7) and the next step is 8: a resume
+    # would say "continuing at step 8" after a "did not finish" story; a
+    # continuation starts the conversation's own next step with no such story.
+    assert seen["step_no"] == 8
+
+
+def test_followup_does_not_deliver_a_handover(session_path, monkeypatch):
+    """A follow-up never receives a handover: the notes belong to the run that
+    lost its step, and a follow-up continues the answered conversation."""
+    _answered_conversation(session_path)
+    # A stale handover next to the checkpoint (left by a run that hit the cap).
+    handover_path = os.path.join(os.path.dirname(session_path), "handover.md")
+    with open(handover_path, "w", encoding="utf-8") as f:
+        f.write("NOTES OF A LOST RUN")
+    seen: dict = {}
+
+    def _fake(console, messages, reasoning_effort, model, step_no=None):
+        seen["sent"] = json.loads(json.dumps(messages, default=str))
+        return _message(tool_calls=[], content="Done."), "", None
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    run_agent("follow-up", followups=[])
+    assert "NOTES OF A LOST RUN" not in json.dumps(seen["sent"])
+
+
 def test_reports_discovered_context_window(capsys, monkeypatch):
     """``run_agent`` reports the proxy's discovered context window once."""
     _install_completion(monkeypatch, [(_message(tool_calls=[]), "")])

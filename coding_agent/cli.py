@@ -22,74 +22,7 @@ _FOLLOWUP_COMMANDS = ("/exit", "/compact", "/resume")
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-The follow-up prompt mechanism implemented recently is broken.
-In the following example, the model implemented an improvement of
-the ui. Once done, the follow-up prompt was "Please commit your changes.".
-2 issues:
-1. The session has been replayed but it shouldn't as there was no restart of the tool.
-2. The request to commit did not happen at all.
-You will have to change DEFAULT_PROMPT back to None to make the tests pass.
-
-Here is the last lines of the log:
-⠸ Step 87 · waiting for the model 30.2s
-
-╭─ Answer ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ Done — the Thinking panel now scrolls instead of freezing. Here's a summary:                                                                                                             │
-│                                                                                                                                                                                          │
-│ ## The problem                                                                                                                                                                           │
-│                                                                                                                                                                                          │
-│ The live Thinking panel is a `rich` `Live` display. Rich's `Live` crops (with an ellipsis) its renderable once it outgrows the console height — that's what made the panel stop updating │
-│ mid-stream once the reasoning reached the screen size.                                                                                                                                   │
-│                                                                                                                                                                                          │
-│ ## The fix                                                                                                                                                                               │
-│                                                                                                                                                                                          │
-│ **New module `coding_agent/thinking_panel.py`:**                                                                                                                                         │
-│ - `ScrollingPanel` — a custom renderable that draws the same blue-bordered "Thinking" panel, but windowing its body to the console height with a **tail-following offset**: as reasoning │
-│ streams in, older lines scroll off the top (like `tail -f`) and the newest lines stay visible. The border and title stay fixed. A `scroll_offset` parameter (default `-1` = follow tail) │
-│ allows pinning a position (used by tests).                                                                                                                                               │
-│ - `thinking_panel(reasoning, console)` — returns the `ScrollingPanel` when there's a console tall enough to scroll; otherwise falls back to the plain `Panel` (non-terminal consoles,    │
-│ tiny terminals), keeping piped/captured output unchanged.                                                                                                                                │
-│                                                                                                                                                                                          │
-│ **Wired into `agent.py`:**                                                                                                                                                               │
-│ - `_run_completion` now builds the live renderable with `thinking_panel(..., console)` instead of the old `_thinking_panel`, and creates the `Live` with `vertical_overflow="crop"` so   │
-│ Rich's own cropping doesn't truncate the self-clipping renderable first. (Rich's `stop()` switches to `"visible"` for the final render, and the plain panel is small by then since the   │
-│ scrollable one is already clipped to screen height.)                                                                                                                                     │
-│                                                                                                                                                                                          │
-│ **Tests (`tests/test_thinking_panel.py`, 6 new):**                                                                                                                                       │
-│ - Short reasoning renders like a plain panel (no regression)                                                                                                                             │
-│ - The regression test: reasoning taller than the console keeps the **tail** visible (a frozen panel would show the head)                                                                 │
-│ - Explicit `scroll_offset` is honoured verbatim; default follows the tail                                                                                                                │
-│ - Window keeps following as more reasoning streams in                                                                                                                                    │
-│ - Tiny/no console falls back to the plain `Panel`                                                                                                                                        │
-│                                                                                                                                                                                          │
-│ `make check` (lint + type-check + full suite) passes: 361 passed, 5 skipped.                                                                                                             │
-╰─ Step 87 Context: 41,182 / 262,144 tokens (15.7%) ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-
-[dim]Previous prompt: 'The reasoning blocks displays nicely live when the model is thinking but it stops when the block reaches the size of the console. Is it possible to let it scroll?\nThe working directory is /home/phoenix/pgeiser/ai/coding_agent\n\nRead AGENTS.md if it exists.'[/dim]
-Type a follow-up prompt to refine the request, or press Enter / Ctrl-D to exit.
-Commands: /exit, /compact, /resume (a command replaces the follow-up run).
-Follow-up> Nice work! Please commit your changes!
-─────────────────────────────────────────────────────────────────────────────────────── Coding Agent ───────────────────────────────────────────────────────────────────────────────────────
-Resuming from session.json: the previous run did not finish (the file is only left behind when a run goes wrong).
-Replayed 179 message(s) of the saved conversation and continuing at step 87; the interrupted run stopped at step 87.
-The saved conversation is about a different prompt than the one typed at this start; it is replayed as it is and the new prompt is appended to it as a user turn.
-Proxy model: /models/gguf/Qwen4-35B-A3B-Q4_K_M.gguf
-Proxy context window: 262144 tokens
-Warning: reasoning effort 'medium' is not supported by /models/gguf/Qwen4-35B-A3B-Q4_K_M.gguf; continuing with 'low' (the model's own reasoning setting).
-Proxy reasoning effort: low
-⠏ Step 87 · waiting for the model 190.6s
-
-╭─ Answer ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│  A live-streaming simulation against the real `Live` class also runs cleanly.                                                                                                            │
-╰─ Step 87 Context: 41,520 / 262,144 tokens (15.8%) ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-
-[dim]Previous prompt: 'Nice work! Please commit your changes!'[/dim]
-Type a follow-up prompt to refine the request, or press Enter / Ctrl-D to exit.
-Commands: /exit, /compact, /resume (a command replaces the follow-up run).
-Follow-up> /exit
-Exiting.
-"""
+DEFAULT_PROMPT = None
 
 
 def parse_command(line: str) -> str | None:
@@ -356,9 +289,11 @@ def _run_interactively(initial_prompt: str) -> None:
     ``initial_prompt``; after each answer the user is asked for a follow-up
     prompt (see :func:`read_followup_prompt`) to refine the previous request.
     Every run in the loop is started with a ``followups`` slot, so a finished
-    run *keeps* its checkpoint: the next run replays the answered conversation
-    and the follow-up reaches the model as a user turn on top of what it just
-    did. An empty follow-up (Enter / Ctrl-D), ``/exit``, or a run that did not
+    run *keeps* its checkpoint: the next run **continues** the answered
+    conversation (its turns replayed, the follow-up appended as a user turn on
+    top of what the model just did -- see ``agent.py:_continued_messages``; a
+    follow-up is *not* a resume of an interrupted run). An empty follow-up
+    (Enter / Ctrl-D), ``/exit``, or a run that did not
     reach an answer (step cap, crash, Ctrl-C) ends the session; when the user
     ends it the checkpoint left behind is removed, so the next start begins
     fresh.

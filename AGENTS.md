@@ -136,8 +136,13 @@ proxy cost ~10 minutes per step.
   **follow-up prompt** (`cli.py:read_followup_prompt`, at a `Follow-up>`
   prompt) so the user can refine the previous request. Every run of the loop is
   started with a `followups` slot, so a finished run **keeps** its checkpoint:
-  the follow-up run replays the answered conversation and reaches the model as
-  a user turn on top of what it just did. An **empty line** (Enter / Ctrl-D)
+  the follow-up run **continues** the answered conversation -- the saved turns
+  are replayed verbatim, the conversation's own prompt stays its head, and the
+  follow-up is appended as a user turn on top of what the model just did, with
+  the loop starting at the conversation's *last* step. A follow-up is **not** a
+  resume: the checkpoint it finds was kept deliberately (the answer above), so
+  there is no "the previous run did not finish" story and no interrupted step to
+  re-enter (`agent.py:_continued_messages`). An **empty line** (Enter / Ctrl-D)
   ends the session -- and the kept checkpoint is then removed, so the next
   start begins fresh -- and `/exit`, `/compact` and `/resume` work there too
   (the latter two run the agent on the checkpoint, which by now holds the
@@ -396,9 +401,11 @@ be picked up where it stopped, instead of restarting from scratch:
   fallback, or max steps) *removes* the file,
   so the next run starts fresh -- **unless it was started with a `followups`
   slot** (the interactive follow-up loop): such a run *keeps* its checkpoint on
-  a finished answer, so the follow-up replays the answered conversation; the
-  cli removes that checkpoint when the user ends the session (see *Follow-up
-  prompts* above). A crash leaves it in place, and a graceful
+  a finished answer, so the follow-up **continues** that answered conversation
+  (its turns replayed, the follow-up appended as a user turn, starting at the
+  conversation's last step -- not a resume, see *Follow-up prompts* above); the
+  cli removes that checkpoint when the user ends the session. A crash leaves it
+  in place, and a graceful
   Ctrl-C abort (see above) re-writes it for the exact abort point before
   leaving it in place too -- either way that is precisely what makes the next
   start a resume.
