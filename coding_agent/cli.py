@@ -16,52 +16,29 @@ import os
 import sys
 
 from . import config, logger, run_agent, session
-from .prompts import COMMAND_HELP, PROMPT_HEADER
+from .prompts import COMMAND_HELP, INIT_PROMPT, PROMPT_HEADER
 
 # Commands understood *at a follow-up prompt* too: ``/exit`` quits, ``/compact``
 # and ``/resume`` run the agent the way the startup commands do.
-_FOLLOWUP_COMMANDS = ("/exit", "/compact", "/resume")
+_FOLLOWUP_COMMANDS = ("/exit", "/init", "/compact", "/resume")
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = """
-Implement /init command. It should execute the prompt below (between ---)
----
-Create or update `AGENTS.md` for this repository.
-
-Prefer source code as truth over docs.
-
-Good `AGENTS.md` content is hard-earned context that took reading
-multiple files to infer.
-
-Include only high-signal, repo-specific guidance such as:
-- exact commands and shortcuts the agent would otherwise guess wrong
-- architecture notes that are not obvious from filenames
-- conventions that differ from language or framework defaults
-- setup requirements, environment quirks, and operational gotchas
-- references to existing instruction sources that matter
-
-Exclude:
-- generic software advice
-- long tutorials or exhaustive file trees
-- obvious language conventions
-- speculative claims or anything you could not verify
----
-Revert DEFAULT_PROMPT to None to make the tests pass.
-When you're done, please commit your changes.
-"""
+DEFAULT_PROMPT = None
 
 
 def parse_command(line: str) -> str | None:
     """Return the command ``line`` types, or ``None`` when it is prompt text.
 
-    Only a line whose first word is ``/exit``, ``/compact`` or ``/resume`` is a
-    command (the word may carry arguments, which are ignored -- none of the three
-    takes any); anything else is prompt text and is handled by the caller. The
-    commands are typed *instead of* a prompt, before the first line (see
-    :func:`read_interactive_command`):
+    Only a line whose first word is ``/exit``, ``/init``, ``/compact`` or
+    ``/resume`` is a command (the word may carry arguments, which are ignored --
+    none of them takes any); anything else is prompt text and is handled by the
+    caller. The commands are typed *instead of* a prompt, before the first line
+    (see :func:`read_interactive_command`):
 
     * ``/exit`` -- quit without running anything (exit code 0);
+    * ``/init`` -- run the agent on :data:`prompts.INIT_PROMPT`: create or
+      update ``AGENTS.md`` from the repository's source code;
     * ``/compact`` -- run the agent on the resumed conversation with a *forced*
       compaction of its first step (``run_agent(..., force_compact=True)``), so
       the older turns are compressed even while the payload still fits the
@@ -71,7 +48,7 @@ def parse_command(line: str) -> str | None:
       run stopped).
     """
     word = line.strip().split(maxsplit=1)[0].lower() if line.strip() else ""
-    if word in ("/exit", "/compact", "/resume"):
+    if word in ("/exit", "/init", "/compact", "/resume"):
         return word
     return None
 
@@ -300,7 +277,7 @@ def _resume_possible(session_file: str) -> bool:
 def _run(
     command: str, prompt: str | None = None, *, followups: list | None = None
 ) -> None:
-    """Run the agent for ``command`` (``/compact`` or ``/resume``).
+    """Run the agent for ``command`` (``/init``, ``/compact`` or ``/resume``).
 
     ``prompt`` is the task to run on when there is no conversation to resume
     from (both commands work on a checkpointed conversation; ``/resume`` without
@@ -311,6 +288,15 @@ def _run(
     still works after a command run.
     """
     session_file = config.SESSION_FILE
+    if command == "/init":
+        # ``/init`` is a fresh task, not a continuation: run the AGENTS.md
+        # task on the current conversation's working directory.
+        run_agent(
+            prompt or INIT_PROMPT,
+            session_file=session_file,
+            followups=followups,
+        )
+        return
     if command == "/resume":
         # ``run_agent`` already treats an existing session.json as the
         # conversation to continue (it replays the checkpoint and re-enters the
@@ -346,9 +332,10 @@ def read_followup_prompt(previous: str) -> str | None:
     did). A line that is not a command is follow-up text; an **empty line** (or
     Ctrl-D) means "no follow-up" and ends the session, exactly like the empty
     line that submits the first prompt does for :func:`read_interactive_prompt`.
-    The commands understood here are ``/exit`` (quit) and -- as at startup --
-    ``/compact`` / ``/resume`` (run the agent on the checkpoint, which by now
-    holds the conversation that was just answered). A Ctrl-C likewise brings
+    The commands understood here are ``/exit`` (quit), ``/init`` (run the
+    AGENTS.md task), and -- as at startup -- ``/compact`` / ``/resume`` (run the
+    agent on the checkpoint, which by now holds the conversation that was just
+    answered). A Ctrl-C likewise brings
     the follow-up prompt back without ending the session (see
     :func:`_interrupted_input`): an *empty* answer is what ends the session
     here, so a Ctrl-C must only ever re-ask; Ctrl-D still ends it.
@@ -377,7 +364,7 @@ def read_followup_prompt(previous: str) -> str | None:
             print("[dim]Interrupted -- ask for the follow-up again.[/dim]")
             continue
         command = parse_command(line)
-        if command in ("/compact", "/resume"):
+        if command in ("/init", "/compact", "/resume"):
             return command
         if command == "/exit":
             return None
@@ -421,7 +408,7 @@ def _run_interactively(initial_prompt: str) -> None:
                 logger.log("session ended by the user (no follow-up)")
                 print("Exiting.")
                 return
-            if followup in ("/compact", "/resume"):
+            if followup in ("/init", "/compact", "/resume"):
                 logger.log(f"command: {followup}")
                 _run(followup, followups=followups)
                 return
@@ -494,7 +481,7 @@ def main(argv: list[str] | None = None) -> None:
             # fresh conversation is the only thing this start can run.
             print(f"No session to resume from {config.SESSION_FILE}; type a prompt.")
             continue
-        if command in ("/compact", "/resume"):
+        if command in ("/init", "/compact", "/resume"):
             logger.log(f"command: {command}")
             _run(command, prompt)
             return

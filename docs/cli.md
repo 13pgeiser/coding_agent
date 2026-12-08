@@ -36,6 +36,9 @@ typed, the first line entered at the `Prompt>` prompt is checked for a command
 (the header prints them; `prompts.py:COMMAND_HELP`):
 
 - `/exit` quits without running anything (exit code 0).
+- `/init` runs the agent on `prompts.py:INIT_PROMPT` -- a fixed task that
+  creates or updates `AGENTS.md` from the repository's source code -- as a
+  fresh run on the current conversation.
 - `/compact` runs the agent with a **forced compaction** of the resumed
   conversation: `run_agent(..., force_compact=True)` makes the loop compact (the
   same strategy ladder, the same guarantees) before its *second* step -- the
@@ -51,7 +54,8 @@ typed, the first line entered at the `Prompt>` prompt is checked for a command
 
 A command line is consumed by the command, not folded into the prompt text;
 anything that is not a command is prompt text. Commands only exist for the
-interactive prompt (`DEFAULT_PROMPT is None`).
+interactive prompt (`DEFAULT_PROMPT is None`), and at a `Follow-up>` prompt too
+-- where `/init` runs the same task as at startup.
 
 ## Follow-up prompts
 

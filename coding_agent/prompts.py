@@ -21,6 +21,7 @@ terminal, kept here so all prompt text lives in one module.
 __all__ = [
     "COMMAND_HELP",
     "HANDOVER_HEADER",
+    "INIT_PROMPT",
     "PROMPT_HEADER",
     "SYSTEM_PROMPT",
     "handover_prompt",
@@ -40,8 +41,31 @@ PROMPT_HEADER = (
 # ``/compact`` forces a compaction of the resumed conversation, and ``/resume``
 # replays ``session.json``.
 COMMAND_HELP = (
-    "Commands: /exit quits, /compact forces compaction, /resume replays session.json."
+    "Commands: /exit quits, /init creates/updates AGENTS.md, /compact forces "
+    "compaction, /resume replays session.json."
 )
+
+# The task the ``/init`` command runs (see ``coding_agent.cli.parse_command``):
+# the agent creates or updates ``AGENTS.md`` from the repository's source code.
+INIT_PROMPT = """Create or update `AGENTS.md` for this repository.
+
+Prefer source code as truth over docs.
+
+Good `AGENTS.md` content is hard-earned context that took reading
+multiple files to infer.
+
+Include only high-signal, repo-specific guidance such as:
+- exact commands and shortcuts the agent would otherwise guess wrong
+- architecture notes that are not obvious from filenames
+- conventions that differ from language or framework defaults
+- setup requirements, environment quirks, and operational gotchas
+- references to existing instruction sources that matter
+
+Exclude:
+- generic software advice
+- long tutorials or exhaustive file trees
+- obvious language conventions
+- speculative claims or anything you could not verify"""
 
 # The one-line framing the loop puts in front of a handover when it delivers it
 # to the model: a bare pile of notes would read like a fresh instruction, and
