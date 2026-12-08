@@ -24,7 +24,32 @@ _FOLLOWUP_COMMANDS = ("/exit", "/compact", "/resume")
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
-DEFAULT_PROMPT = None
+DEFAULT_PROMPT = """
+Implement /init command. It should execute the prompt below (between ---)
+---
+Create or update `AGENTS.md` for this repository.
+
+Prefer source code as truth over docs.
+
+Good `AGENTS.md` content is hard-earned context that took reading
+multiple files to infer.
+
+Include only high-signal, repo-specific guidance such as:
+- exact commands and shortcuts the agent would otherwise guess wrong
+- architecture notes that are not obvious from filenames
+- conventions that differ from language or framework defaults
+- setup requirements, environment quirks, and operational gotchas
+- references to existing instruction sources that matter
+
+Exclude:
+- generic software advice
+- long tutorials or exhaustive file trees
+- obvious language conventions
+- speculative claims or anything you could not verify
+---
+Revert DEFAULT_PROMPT to None to make the tests pass.
+When you're done, please commit your changes.
+"""
 
 
 def parse_command(line: str) -> str | None:
