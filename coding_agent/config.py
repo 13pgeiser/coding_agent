@@ -60,7 +60,7 @@ MODEL: str | None = None
 # back to a level the model accepts, or sends no effort at all and lets the model
 # use its own default -- warning the operator rather than stopping the run.
 # ``"medium"`` is a balanced default between depth and speed.
-REASONING_EFFORT = "medium"
+REASONING_EFFORT = "low"
 
 # Upper bound (in tokens) on the context window the loop will use, or ``None`` /
 # ``0`` to use whatever the proxy reports with no cap.
