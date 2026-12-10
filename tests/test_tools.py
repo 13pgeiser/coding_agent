@@ -131,6 +131,43 @@ class TestOutputBudget:
         out = execute_tool("read_file", {"path": str(tmp_path / "nope.txt")})
         assert out.startswith("Error executing read_file: [Errno 2]")
 
+    def test_output_stays_bounded_when_counting_raises(self, tmp_path, monkeypatch):
+        """A raising ``count_tokens`` degrades to a byte-budget slice, not a crash.
+
+        The bound lives *inside* the step, so an exception from the tokenizer
+        would take the whole run down; the fallback keeps the invariant that
+        matters (the result is bounded) instead.
+        """
+        from coding_agent import compaction
+        from coding_agent.tools import impl
+
+        def boom(*_args, **_kwargs):
+            raise ValueError(
+                "Encountered text corresponding to disallowed special token"
+            )
+
+        monkeypatch.setattr(compaction, "count_tokens", boom)
+        monkeypatch.setattr(impl, "OUTPUT_MARGIN", 100)
+        (tmp_path / "big.txt").write_text("x" * 200_000)
+        out = execute_tool("read_file", {"path": str(tmp_path / "big.txt")})
+        # Bounded by the byte budget (100 tokens * ~4 bytes), with the note.
+        assert len(out.encode("utf-8")) < 200_000
+        assert "condensed" in out
+
+    def test_byte_budget_fallback_keeps_head_and_tail(self, monkeypatch):
+        from coding_agent.compaction import condense_tool_output
+
+        result = "HEAD-MARKER" + "x" * 200_000 + "TAIL-MARKER"
+
+        def boom(*_args, **_kwargs):
+            raise ValueError("counting is down")
+
+        monkeypatch.setattr("coding_agent.compaction.count_tokens", boom)
+        out = condense_tool_output("run_shell", result, 100)
+        assert "HEAD-MARKER" in out
+        assert "TAIL-MARKER" in out
+        assert len(out.encode("utf-8")) <= 100 * 4 + 500  # budget + the note
+
 
 def test_every_schema_has_required_shape():
     """Every schema is a function-calling ``ChatCompletionFunctionToolParam``."""

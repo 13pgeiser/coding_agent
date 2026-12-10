@@ -31,6 +31,20 @@ class TestCountTokens:
         # Different encodings are allowed; the count is just non-zero either way.
         assert count_tokens("hello", encoding_name="cl100k_base") > 0
 
+    def test_special_token_lookalikes_do_not_raise(self):
+        # Tool output routinely contains text that collides with an encoding's
+        # special tokens (``<|end|>``, ``<|constrain|>`` and friends). tiktoken raises
+        # ValueError on those unless the check is switched off, which would
+        # otherwise kill a run from deep inside compaction, so counting has to
+        # tolerate arbitrary model and tool output.
+        for text in ("<|end|>", "<|constrain|>x", "<|reserved_1|>"):
+            assert count_tokens(text) > 0
+
+    def test_special_token_lookalikes_count_as_literal_text(self):
+        # The count must reflect the literal characters, not one special token:
+        # the same text surrounded by more context has to count higher.
+        assert count_tokens("<|end|>") < count_tokens("a " + "<|end|>" + " b")
+
 
 class TestNewTokenizer:
     def test_returns_same_instance_when_memoised(self):

@@ -13,7 +13,9 @@ as close as practical to what the proxy itself measures.
 Counting is tolerant of data that is not valid UTF-8 (binary tool output,
 globs of files, etc.): the permissive decode maps every possible byte value to a
 visible code point and ``encode`` coerces ``bytes`` to text first, so no input
-raises.
+raises. Counting is equally tolerant of text that *looks* like a special token
+(``<|endoftext|>``, or a shell trace that happens to contain ``'</'``): see
+``count_tokens`` for why the special-token check is switched off.
 """
 
 from __future__ import annotations
@@ -82,6 +84,17 @@ def count_tokens(text: object, encoding_name: str = _ENCODING_NAME) -> int:
     the latter is normalised so that binary or non-UTF-8 tool output can be
     counted without raising. An empty value counts as zero tokens.
 
+    The special-token check is disabled (``disallowed_special=()``). By default
+    ``tiktoken`` raises ``ValueError`` on text that matches one of the encoding's
+    special tokens -- which is a real hazard here, because everything counted is
+    *model or tool output*, not curated prompt text: a traceback quoting an
+    unterminated ``'</'``, a test fixture containing ``<|file_sep|>`` (the
+    tokenizer itself raises ``Encountered text corresponding to disallowed
+    special token``) would otherwise kill the run from inside compaction. With the
+    check off such text is encoded as ordinary text, which is also the only sane
+    thing to count: the API side rejects or escapes special tokens itself, so
+    counting them as literal characters matches what the model actually sees.
+
     The result is memoised (see ``_COUNT_CACHE``): compaction counts the same
     payload over and over while it tries candidate strategies, and re-encoding a
     large tool result on every one of those passes is what made a compaction
@@ -97,7 +110,9 @@ def count_tokens(text: object, encoding_name: str = _ENCODING_NAME) -> int:
         if cached is not None:
             _COUNT_CACHE.move_to_end(key)
             return cached
-    tokens = len(new_tokenizer(encoding_name).encode(_to_text(text)))
+    tokens = len(
+        new_tokenizer(encoding_name).encode(_to_text(text), disallowed_special=())
+    )
     if key is not None:
         _COUNT_CACHE[key] = tokens
         if len(_COUNT_CACHE) > _COUNT_CACHE_MAX_ENTRIES:

@@ -126,7 +126,10 @@ it away: the result keeps the beginning and the end of its text (where the
 command, its first results and the error live), states how many tokens were
 dropped, and tells the model how to ask for the rest (a line range instead of
 the whole file, `head`/`tail`/`grep`, a narrower glob, or redirecting to a file
-and reading it in parts).
+and reading it in parts). If token counting itself raises on some pathological
+input, the condensation falls back to a byte-budget slice (`limit` × ~4 bytes,
+head/tail, same note) — a raise-proof guarantee that the step is never taken
+down from inside its own bound; the failure is logged.
 
 Discarding it outright was the other half of the compaction bug: the model
 learned nothing from the call it had made, and a conversation that had already

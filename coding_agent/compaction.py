@@ -182,6 +182,15 @@ SHRINK_MAX_PASSES = 8
 _NOTE_SCAN_CHARS = 200
 _CONDENSED_NOTE_RE = re.compile(r"tokens of tool output condensed")
 
+# Approximate bytes per token used by the *last-resort* bound in
+# :func:`condense_tool_output` when token counting itself raises: a tokenizer
+# that fails on some pathological input must not kill the step it is bounding.
+# ``cl100k_base`` averages roughly four bytes per token over plain text, so a
+# quarter of the bytes is the same ballpark -- and since the fallback exists to
+# keep the step alive, it deliberately under-keeps rather than risk feeding
+# back a result that is still over the bound.
+_FALLBACK_BYTES_PER_TOKEN = 4
+
 # The strategies, best-first, with the score each one gets while the proxy
 # supports reasoning (see :func:`score_strategy`). A score of zero means "not a
 # candidate at all", so a strategy that scored zero always leaves the others a
@@ -1404,6 +1413,27 @@ def condense_tool_output(name: str, result: str, limit: int) -> str:
     is never left guessing why the output stopped. The full output stays in the log,
     which is uncapped by design.
     """
+    try:
+        return _condense_tool_output_counted(name, result, limit)
+    except Exception as e:  # noqa: BLE001 -- deliberately total: a bound whose
+        # own failure kills the step is no bound at all, so *anything* the
+        # counting path raises degrades to the byte-budget slice below.
+        # The token counter is the one thing that could still take this bound down
+        # from the inside (a tokenizer that raises on pathological input, say), and
+        # a bound whose own failure kills the step is no bound at all. The
+        # invariant that matters here is the *byte* one: whatever counting did or
+        # did not manage, the result handed back must be bounded. Fall back to a
+        # slice sized from a bytes-per-token estimate, keep the head/tail shape
+        # and the note, and log the failure so the real cause is never lost.
+        logger.log(
+            f"tool {name}: token counting raised while bounding its output "
+            f"({e.__class__.__name__}: {e}); falling back to a byte-budget slice"
+        )
+        return _byte_budget_slice(name, result, limit)
+
+
+def _condense_tool_output_counted(name: str, result: str, limit: int) -> str:
+    """The token-counted body of :func:`condense_tool_output`."""
     tokens = count_tokens(result)
     if tokens <= limit:
         return result
@@ -1428,6 +1458,35 @@ def condense_tool_output(name: str, result: str, limit: int) -> str:
         "beginning and end are shown above. Re-run the call with a smaller scope "
         "(a line range, head/tail/grep, a narrower glob) to see more."
     )
+
+
+def _byte_budget_slice(name: str, result: str, limit: int) -> str:
+    """Bound ``result`` by *bytes* when token counting is unavailable.
+
+    The last-resort path of :func:`condense_tool_output`, reached only when the
+    counting itself raises. It keeps the same head/tail shape (the head says what
+    ran, the tail what went wrong) and the same note telling the model what
+    happened and how to ask for more, but sizes the kept text from a
+    bytes-per-token estimate of the bound rather than from a token count: a
+    crude but raise-proof guarantee that the result handed back is bounded.
+    """
+    budget_bytes = max(limit, 1) * _FALLBACK_BYTES_PER_TOKEN
+    if len(result.encode("utf-8", errors="replace")) <= budget_bytes:
+        # Already inside the byte budget: hand back the verbatim result. Counting
+        # failed, so this is the honest estimate -- the result may still be over
+        # the *token* bound, but it is bounded and nothing was thrown away.
+        return result
+    head_bytes = budget_bytes // 2
+    tail_bytes = budget_bytes - head_bytes
+    encoded = result.encode("utf-8", errors="replace")
+    # Slice on bytes, then decode permissively, so a multibyte character can
+    # never make the fallback raise (the whole point of it is that it cannot).
+    head = encoded[:head_bytes].decode("utf-8", errors="replace").rstrip()
+    tail = encoded[len(encoded) - tail_bytes :].decode("utf-8", errors="replace")
+    # Drop a leading partial character the byte slice may have cut in half.
+    tail = tail.lstrip("\ufffd").lstrip()
+    parts = [head, _shrink_note(0, len(result)), tail]
+    return "\n".join(part for part in parts if part)
 
 
 # --------------------------------------------------------------------------- #

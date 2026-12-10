@@ -38,7 +38,11 @@ what the server will actually honour.
 Token counts use [`tiktoken`](https://github.com/openai/tiktoken) via
 `coding_agent/tokenizer.py:count_tokens`, so the budget accounts for the *full*
 payload (system prompt, user turn, every assistant message and tool result,
-including tool-call ids/names/arguments), not just the latest turn.
+including tool-call ids/names/arguments), not just the latest turn. Counting runs
+with `disallowed_special=()`: everything counted is model or tool *output*, which
+can contain text that collides with an encoding's special tokens (a traceback
+quoting `''`, for instance), and tiktoken raises on that by default -- which
+would crash the loop from inside compaction rather than merely mis-counting.
 
 As history grows the loop keeps a **safety budget**: while
 `max_context - COMPACT_MARGIN` tokens remain it runs freely; once the budget is
