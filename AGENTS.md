@@ -103,11 +103,15 @@ checkpoint plus a `handover.md` the next run receives. Details:
   preceding assistant `tool_calls` message; every history the proxy accepts has
   this property, and compaction, resume-replay and handover turns all enforce it.
 - **A failure the model caused is a tool result, not a crash.** Bad JSON
-  arguments, truncated responses, tool exceptions, proxy errors and a failed
-  compaction all degrade into a message the loop continues from.
+  arguments (invalid, or valid JSON that is not an object), truncated responses,
+  tool exceptions, proxy errors and a failed compaction all degrade into a
+  message the loop continues from.
 - **Nothing blocking is unbounded.** Every wait — shell commands, proxy
   requests, the stream, post-kill cleanup, compaction's own token counting — has
-  an explicit bound in `config.py` or `compaction.py`.
+  an explicit bound in `config.py` or `compaction.py`. A proxy that fails
+  mid-run is retried, but only for `config.MAX_API_ERRORS` (3) consecutive
+  steps; a tool result that merely *starts with* `Error executing ` is still
+  condensed — the condensation exemption is by provenance, not by prefix.
 - **The context budget is decided on the proxy's number** (`TRUST_PROXY_TOKENS`),
   and the console shows exactly the number the loop acts on.
 - **`log.txt` is uncapped by design**; only the *console* is capped.

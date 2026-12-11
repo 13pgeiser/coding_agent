@@ -1043,6 +1043,31 @@ def test_malformed_tool_arguments_answered_with_error(monkeypatch, capsys):
     assert "Retry the call" in out
 
 
+def test_non_object_arguments_answered_with_error(monkeypatch, capsys):
+    """Arguments that are valid JSON but not an object are answered, not run.
+
+    Function arguments are always a JSON object; an array, a bare string,
+    ``null`` or a number is a malformed call. The loop answers it through the
+    tool result channel (the same channel a JSON-decode failure uses) instead
+    of letting the tool's internals raise an opaque ``AttributeError`` about
+    ``.get``/iteration on the wrong type.
+    """
+    exec_mock = MagicMock(return_value="ok")
+    bad = _tool_call(
+        "c1", "list_dir", arguments="[1, 2, 3]"
+    )  # valid JSON, but not an object
+    _install_completion(
+        monkeypatch,
+        [(_message(tool_calls=[bad]), ""), (_message(tool_calls=[]), "")],
+    )
+    with patch.object(agent, "execute_tool", exec_mock):
+        run_agent("task")
+    exec_mock.assert_not_called()
+    out = capsys.readouterr().out
+    assert "Error executing list_dir: arguments must be" in out
+    assert "JSON object" in out
+
+
 def test_truncated_response_tells_model_to_retry(monkeypatch, capsys):
     """A ``finish_reason == "length"`` turn with tool calls is answered with a
     clear "response was truncated" tool result instead of crashing."""
@@ -1784,3 +1809,111 @@ def test_stream_timeout_retries_the_step_and_recovers(monkeypatch, capsys):
     assert "timed out" in out
     # The run finished normally after the retry.
     assert "Answer" in out
+
+
+def _flaky_completion(monkeypatch, failures: list, result=None):
+    """Stub ``_run_completion`` to raise the first len(failures) calls, then
+    return ``result`` (a normal final answer) for every later call."""
+    if result is None:
+        result = (_message(tool_calls=[]), "", None)
+
+    def _fake(*_args, **_kwargs):
+        if failures:
+            raise failures.pop(0)
+        return result
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+
+
+def test_single_proxy_failure_retries_the_step_and_recovers(monkeypatch, capsys):
+    """A failed step does not kill the run: local proxies flap, so the loop
+    reports the failure, keeps the checkpoint at the same step and retries --
+    a later completion then finishes the task normally."""
+    monkeypatch.setattr(proxy, "resolve_model", lambda model=None: "stub-model")
+    _flaky_completion(monkeypatch, [_connection_error()])
+    run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "proxy request failed" in out
+    # The console wraps long lines, so assert on fragments, not full sentences.
+    assert "retrying" in out and "the step" in out
+    assert "Answer" in out  # the run finished normally after the retry
+
+
+def test_consecutive_proxy_failures_end_the_run_with_a_bounded_cost(
+    monkeypatch, capsys, session_path
+):
+    """A persistently broken proxy costs a *bounded* number of steps.
+
+    Before the bound every step failed and the loop retried forever; now
+    ``config.MAX_API_ERRORS`` consecutive failures end the run with a clear
+    message. A run that had completed at least one step keeps its checkpoint
+    (a failed step appends nothing), so the next start resumes from there.
+    """
+    monkeypatch.setattr(proxy, "resolve_model", lambda model=None: "stub-model")
+    # Step 1 completes (a tool call), then the proxy stays broken.
+    calls: list = []
+    fail = _connection_error()
+
+    def _fake(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return (
+                _message(tool_calls=[_tool_call("c1", "run_shell")]),
+                "",
+                None,
+            )
+        raise fail
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    with patch.object(agent, "execute_tool", MagicMock(return_value="ok")):
+        run_agent("task")
+
+    out = capsys.readouterr().out
+    assert "consecutive" in out and "MAX_API_ERRORS" in out
+    # The bound was spent after MAX_API_ERRORS failures, each reported once
+    # (the console wraps, so count the fragment that survives every wrap).
+    assert out.count("request failed") == config.MAX_API_ERRORS
+    # The checkpoint survived the first completed step: the run resumes from
+    # there next start.
+    assert os.path.exists(session_path)
+
+
+def test_proxy_failures_that_are_not_consecutive_do_not_count_up(monkeypatch, capsys):
+    """The counter is *consecutive*: a step that completes resets it, so a
+    flapping proxy that recovers between failures never ends the run."""
+    monkeypatch.setattr(proxy, "resolve_model", lambda model=None: "stub-model")
+    calls: list = []
+    # Fail once per step, alternating with a successful step. Every completed
+    # step *asks for a tool* (a tool call keeps the loop going: content alone
+    # is a final answer and would end the run after the first one), and the
+    # last completion answers without tools.
+    _call = _tool_call("c1", "run_shell", arguments='{"command": "true"}')
+    sequence = [
+        _connection_error(),
+        (_message(tool_calls=[_call]), "", None),
+        _connection_error(),
+        (_message(tool_calls=[_call]), "", None),
+        _connection_error(),
+        (_message(tool_calls=[_call]), "", None),
+        (_message(tool_calls=[], content="done"), "", None),
+    ]
+
+    def _fake(*_args, **_kwargs):
+        calls.append(True)
+        item = sequence.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(agent, "_run_completion", _fake)
+    run_agent("task", max_steps=20)
+
+    out = capsys.readouterr().out
+    # Each failure was reported ... (the console wraps, so count the fragment
+    # that survives every wrap: "request failed").
+    assert out.count("request failed") == 3
+    # ... but the run never announced hitting the consecutive bound ...
+    assert "in a" not in out or "row" not in out
+    # ... and it finished on the last completion (the loop kept going).
+    assert len(calls) == 7

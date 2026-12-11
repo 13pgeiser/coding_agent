@@ -76,6 +76,19 @@ resolved to -- including an `OPENAI_BASE_URL` override -- so the line always
 names the proxy the run actually tried, and says how to point the agent at
 another one.
 
+**A mid-run proxy failure is retried, but only for a bounded number of steps.**
+A step whose request fails with a connection error or an SDK `APIError` (the
+ones the in-step recoveries in `_run_completion` do not already cover -- a
+rejected reasoning effort or `stream_options`, both retried in place) does not
+end the run: local proxies flap, so the failed step is retried with the
+checkpoint untouched -- the same recovery the stream timeout uses. The retry is
+bounded by `config.py:MAX_API_ERRORS` (default `3`) *consecutive* failures: a
+persistently broken proxy ends the run after that many with a clear message
+instead of retrying every step forever, and the counter resets on any step that
+completes, so a flapping proxy that recovers between failures never accumulates
+toward the bound. (A run that had completed at least one step keeps its
+checkpoint, so the next start resumes from there.)
+
 **The "waiting for the model" phase is bounded in total, too.** The SDK's
 per-phase timeout only fires *between* stream chunks, so a proxy that keeps
 trickling bytes (or never finishes at all) can hold a step open forever — a run
@@ -103,6 +116,11 @@ arguments that are not valid JSON either. Neither case crashes the loop:
   `Error executing {name}: arguments were not valid JSON: ...` (and logged with
   the raw arguments), the tool is not executed, and the loop continues so the
   model can simply retry the call.
+- Arguments that parse but are **not a JSON object** (an array, a bare string,
+  `null`, a number) are answered the same way --
+  `Error executing {name}: arguments must be a JSON object, got ...` -- instead
+  of letting a tool's internals raise an opaque `AttributeError` about `.get` /
+  iteration on the wrong type.
 - The proxy's `finish_reason` for each completion is recorded by
   `_run_completion` (exposed as `agent.last_finish_reason`) and inspected by
   the loop. A turn with `finish_reason == "length"` that requested tools is
@@ -135,9 +153,15 @@ Discarding it outright was the other half of the compaction bug: the model
 learned nothing from the call it had made, and a conversation that had already
 grown past the window could not be trimmed back into it. `OUTPUT_MARGIN` is
 deliberately much smaller than `COMPACT_MARGIN` so any single result always fits
-even when the conversation is already nearly full. Tool *errors* (never large)
-pass through unbounded, and the full output of every call is always in `log.txt`,
-which is uncapped by design.
+even when the conversation is already nearly full. The *only* results exempt
+from the bound are the failure messages `execute_tool` builds **itself** (an
+unknown-tool message, a normalised `Error executing ...`) -- decided by
+*provenance*, never by sniffing the result's prefix: a tool's output is
+untrusted text and may legitimately begin with `Error executing ` (a `grep` over
+the project's own source, say), and such a result is bounded like any other --
+otherwise one line of prefix would smuggle an arbitrarily large result past the
+bound. The full output of every call is always in `log.txt`, which is uncapped
+by design.
 
 Only the portion printed to the **console** is line-capped, by
 `config.py:TOOL_OUTPUT_MAX_LINES` (default 50 lines).

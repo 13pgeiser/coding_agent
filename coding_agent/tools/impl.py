@@ -24,11 +24,6 @@ from ..config import OUTPUT_MARGIN, SHELL_KILL_GRACE, SHELL_TIMEOUT
 # Matches a unified-diff hunk header, e.g. ``@@ -1,3 +1,4 @@``.
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
-# The prefix every normalised tool failure carries (``execute_tool`` turns any
-# exception into ``"Error executing {name}: ..."``), used to keep an error from
-# being condensed like a tool's output.
-_ERROR_PREFIX = "Error executing "
-
 
 # --------------------------------------------------------------------------- #
 # Individual tool implementations
@@ -498,6 +493,14 @@ def execute_tool(name: str, args: dict[str, Any]) -> str:
     :func:`coding_agent.compaction.condense_tool_output`) instead of being fed to
     the model verbatim, which is what keeps any single tool result small enough
     for compaction to be able to compact the conversation around it.
+
+    The *only* results exempt from the bound are the ones **this function**
+    produced itself -- the ``Unknown tool`` message and the normalised
+    ``Error executing ...`` of the except-branch (and the loop's truncation
+    errors, which never pass through here). A tool's own output is never exempt
+    on the strength of its text: a result that merely *starts with* the error
+    prefix (a ``grep`` over the project's source, say) is still an ordinary,
+    untrusted, possibly huge result and is bounded like any other.
     """
     logger.log(f"tool call: {name}({args!r})")
     handler = TOOL_FUNCTIONS.get(name)
@@ -505,19 +508,26 @@ def execute_tool(name: str, args: dict[str, Any]) -> str:
         if handler is None:
             result = f"Unknown tool: {name}"
             logger.log(f"tool result: {name} ->\n{result}")
-            return result
+            return _bound_output(name, result, is_error=False)
         result = handler(args)
     except Exception as e:  # noqa: BLE001 - surfaced to the model as tool output
         # Log the failure with its full traceback for later debugging sessions;
-        # the model still gets the usual short error message.
+        # the model still gets the usual short error message. The exemption is
+        # by *provenance* (this string was built here, not returned by the
+        # tool), so an unbounded failure message can never hide an oversized
+        # result behind its prefix.
         logger.log_exception(f"tool {name} raised: {e!s}")
-        return f"Error executing {name}: {e!s}"
+        return _bound_output(name, f"Error executing {name}: {e!s}", is_error=True)
     logger.log(f"tool result: {name} ->\n{result}")
-    return _bound_output(name, result)
+    return _bound_output(name, result, is_error=False)
 
 
-def _bound_output(name: str, result: str) -> str:
+def _bound_output(name: str, result: str, *, is_error: bool) -> str:
     """Return ``result`` unchanged, unless it exceeds ``OUTPUT_MARGIN`` tokens.
+
+    ``is_error`` marks a failure message *built by :func:`execute_tool` itself*
+    (never one produced by a tool), which is the only exemption from the bound --
+    see the docstring below for why the exemption is provenance-based.
 
     An over-budget result is **condensed**, not discarded: it keeps the beginning
     and the end of its text (where the command, its first results and the error
@@ -532,10 +542,18 @@ def _bound_output(name: str, result: str) -> str:
     conversation trimmable by construction. The full output is always in the log
     (``log.txt``), which is uncapped by design.
 
-    Tool *errors* are exempt: they are never large (the implementation produces
-    them), and replacing one with a bound error would hide what actually went wrong.
+    Tool *errors built by :func:`execute_tool` itself (``is_error=True``) are
+    exempt: they are never large (this module produces them), and replacing one
+    with a bound error would hide what actually went wrong. The exemption is
+    decided by that provenance flag, never by sniffing the result's prefix: a
+    tool's own output is untrusted text and may legitimately *start with*
+    ``"Error executing "`` (a ``grep`` over the project's own source, a test
+    fixture that quotes the prefix), and such a result is bounded like any
+    other -- otherwise a single line of prefix would smuggle an arbitrarily
+    large result past the bound and break the "compactable by construction"
+    invariant.
     """
-    if result.startswith(_ERROR_PREFIX):
+    if is_error:
         return result
     return condense_tool_output(name, result, OUTPUT_MARGIN)
 

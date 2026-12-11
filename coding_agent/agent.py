@@ -50,7 +50,7 @@ import time
 from collections.abc import Mapping
 from typing import cast
 
-from openai import APIConnectionError, APIError
+from openai import APIConnectionError, APIError, APITimeoutError
 from openai.types import CompletionUsage
 from openai.types.chat import ChatCompletionMessageParam
 from rich.console import Console
@@ -66,6 +66,7 @@ from .config import (
     BASE_URL,
     COMPACT_MARGIN,
     HANDOVER_FILE,
+    MAX_API_ERRORS,
     MAX_CONTEXT,
     MAX_EMPTY_TURNS,
     MAX_STEPS,
@@ -73,6 +74,7 @@ from .config import (
     SESSION_FILE,
     STEP_WARN_FRACTION,
     STREAM_TIMEOUT,
+    TIMEOUT,
     TOOL_OUTPUT_MAX_LINES,
     client,
 )
@@ -658,6 +660,12 @@ def run_agent(
         # can give up retrying after ``MAX_EMPTY_TURNS`` and fall back to showing
         # the reasoning it did produce as the answer.
         empty_turns = 0
+        # Count consecutive proxy failures (a connection error or an SDK error
+        # the in-step recoveries do not cover) so a persistently broken proxy
+        # ends the run after ``MAX_API_ERRORS`` steps instead of retrying every
+        # step forever; any step that completes resets it (see
+        # ``config.py:MAX_API_ERRORS``).
+        api_errors = 0
 
         for step in range(start_step, max_steps):
             # The 1-based step number every log line, panel and checkpoint uses.
@@ -781,6 +789,45 @@ def run_agent(
                     "retrying the step.",
                     justify="center",
                 )
+                api_errors = 0
+                continue
+            except APITimeoutError as e:
+                # The SDK's per-phase timeout fired (the proxy accepted the
+                # connection but went silent mid-request -- ``config.TIMEOUT``).
+                # Same handling as a total stream timeout: the checkpoint still
+                # holds the state before this step (nothing was appended), so
+                # the step is retried and a crash now resumes here too.
+                # Bounded like every other failure (see ``api_errors`` below):
+                # a wedged proxy costs one step per failure, never the run.
+                logger.log(
+                    f"step {step + 1}: proxy request timed out "
+                    f"(config.TIMEOUT={TIMEOUT:.0f}s): {e}; retrying the step"
+                )
+                console.print(
+                    f"[yellow]Step {step + 1} request timed out[/yellow] "
+                    f"({TIMEOUT:.0f}s, config.TIMEOUT); retrying the step.",
+                    justify="center",
+                )
+                api_errors += 1
+                if not _api_error_retry(api_errors, step, e, console):
+                    return
+                continue
+            except (APIConnectionError, APIError) as e:
+                # The proxy failed the request outright (refused the connection
+                # mid-run, an SDK-level error the in-step recoveries in
+                # ``_run_completion`` do not cover). Local proxies flap, so a
+                # single failure is retried like a stream timeout -- but only
+                # for a bounded number of *consecutive* steps
+                # (``config.MAX_API_ERRORS``): a persistently broken proxy
+                # ends the run instead of retrying every step forever. The
+                # counter resets on any step that completes.
+                logger.log(
+                    f"step {step + 1}: proxy request failed ({e.__class__.__name__}: "
+                    f"{e})"
+                )
+                api_errors += 1
+                if not _api_error_retry(api_errors, step, e, console):
+                    return
                 continue
             # The proxy may still reject the effort we negotiated for it (a
             # template that only checks a level once a real conversation is
@@ -810,6 +857,11 @@ def run_agent(
             # trigger used to budget on a tiktoken count that ran well below what
             # the proxy actually saw.
             size.observe(tokens_in_messages(messages), usage)
+
+            # A step that reached the proxy and came back intact: the
+            # consecutive-failure counter (see ``config.MAX_API_ERRORS``)
+            # starts over from here.
+            api_errors = 0
 
             # The model's reasoning was already shown live as it was streamed in
             # (see ``_run_completion``); here we only append its turn (content +
@@ -1048,16 +1100,39 @@ def run_agent(
                             f"{tool_call['function']['arguments']}"
                         )
                     else:
-                        logger.log(
-                            f"step {step + 1} tool call: {func_name} "
-                            f"args={json.dumps(func_args, default=str)}"
-                        )
-                        console.print(
-                            f"[dim]Step {step + 1}[/dim] "
-                            f"Calling [cyan]{func_name}[/cyan]"
-                            f"[yellow]({escape(str(func_args))})[/yellow]"
-                        )
-                        result = execute_tool(func_name, func_args)
+                        if not isinstance(func_args, dict):
+                            # Valid JSON, but not an object: the models'
+                            # function arguments are always a JSON object, so
+                            # an array, a bare string, ``null`` or a number is
+                            # a malformed call. Answer it through the same
+                            # retry channel the JSON-decode failure uses
+                            # instead of letting the tool's internals raise an
+                            # opaque ``AttributeError`` about ``.get`` /
+                            # iteration on the wrong type.
+                            result = (
+                                f"Error executing {func_name}: arguments must "
+                                f"be a JSON object, got "
+                                f"{type(func_args).__name__}. Retry the call "
+                                "with well-formed JSON arguments."
+                            )
+                            logger.log(
+                                f"step {step + 1}: {func_name} arguments were "
+                                f"valid JSON but not an object "
+                                f"({type(func_args).__name__}); raw "
+                                f"arguments: "
+                                f"{tool_call['function']['arguments']}"
+                            )
+                        else:
+                            logger.log(
+                                f"step {step + 1} tool call: {func_name} "
+                                f"args={json.dumps(func_args, default=str)}"
+                            )
+                            console.print(
+                                f"[dim]Step {step + 1}[/dim] "
+                                f"Calling [cyan]{func_name}[/cyan]"
+                                f"[yellow]({escape(str(func_args))})[/yellow]"
+                            )
+                            result = execute_tool(func_name, func_args)
 
                 # Feed the tool output back into the conversation history first,
                 # so the per-step context figure in the panel footer reflects the
@@ -1245,6 +1320,48 @@ def run_agent(
         # so the process still exits non-zero / the caller still sees it.
         logger.log_exception(f"agent run crashed on task: {task!r}")
         raise
+
+
+def _api_error_retry(
+    api_errors: int, step: int, exc: Exception, console: Console
+) -> bool:
+    """Handle one consecutive proxy failure; return ``True`` to retry the step.
+
+    Local proxies flap (a restart, a reload, a moment of full KV cache), so a
+    single failed step is retried -- the checkpoint still holds the state
+    before it, nothing was appended to the history, and a crash now resumes
+    here too (the same recovery the ``STREAM_TIMEOUT`` path uses). The retry
+    is bounded by ``config.MAX_API_ERRORS`` *consecutive* failures: a
+    persistently broken proxy ends the run with a clear message instead of
+    retrying every step forever. The caller resets the counter on any step
+    that completes.
+    """
+    limit = MAX_API_ERRORS
+    if limit is None or api_errors <= limit:
+        logger.log(
+            f"step {step + 1}: proxy failed ({exc.__class__.__name__}: {exc}); "
+            f"retrying the step ({api_errors} of "
+            f"{'unlimited' if limit is None else limit} consecutive failure(s) "
+            "allowed)"
+        )
+        console.print(
+            f"[yellow]Step {step + 1}: proxy request failed[/yellow] "
+            f"({exc.__class__.__name__}: {exc}); retrying the step.",
+            justify="center",
+        )
+        return True
+    logger.log(
+        f"stopped: {api_errors} consecutive proxy failures (config."
+        f"MAX_API_ERRORS={limit}); the checkpoint is left for a resume"
+    )
+    console.print(
+        f"[red]Stopping[/red]: the proxy failed [b]{api_errors}[/b] steps in a "
+        f"row (config.MAX_API_ERRORS is [b]{limit}[/b]). The run can be "
+        "restarted once the proxy is healthy; a run that had completed at "
+        "least one step keeps its checkpoint and resumes from there.",
+        justify="center",
+    )
+    return False
 
 
 class StreamTimeoutError(RuntimeError):

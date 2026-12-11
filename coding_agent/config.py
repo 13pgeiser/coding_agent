@@ -308,6 +308,20 @@ STREAM_TIMEOUT = 1800.0
 # attempts (~4 minutes).
 MAX_RETRIES = 1
 
+# How many *consecutive* steps a run may lose to proxy failures (a connection
+# error or an SDK ``APIError`` that is not one of the parameters the loop
+# already recovers from inside ``_run_completion`` -- a rejected reasoning
+# effort or ``stream_options``, both retried in place) before it gives up.
+#
+# A single failure does not end the run: the failed step is simply retried (the
+# checkpoint still holds the state before it, exactly like the
+# ``STREAM_TIMEOUT`` path), because local proxies flap -- a restart, a reload,
+# a moment of full KV cache. The counter resets on any step that completes, so
+# only a *consecutive* run of failures counts, and a persistently broken proxy
+# ends the run after ``MAX_API_ERRORS`` steps instead of retrying every step
+# of an infinite loop. Set to ``None`` to retry forever (the old behaviour).
+MAX_API_ERRORS = 3
+
 # File (relative to the working directory) that every log entry is appended
 # to: session start, proxy discovery, every completion, full model reasoning
 # and content, every tool call (name + full arguments) and its full result,

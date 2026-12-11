@@ -154,6 +154,28 @@ class TestOutputBudget:
         assert len(out.encode("utf-8")) < 200_000
         assert "condensed" in out
 
+    def test_output_starting_with_the_error_prefix_is_condensed(
+        self, tmp_path, monkeypatch
+    ):
+        """An over-budget result that *starts with* the error prefix is bounded.
+
+        The exemption from the bound is decided by provenance (did
+        ``execute_tool`` build this failure string itself?), never by sniffing
+        the result's prefix: a tool's output is untrusted text and may
+        legitimately begin with ``"Error executing "`` -- e.g. a ``grep`` over
+        the project's own source. Prefix-sniffing used to let one such line
+        smuggle an arbitrarily large result past the bound.
+        """
+        from coding_agent.tools import impl
+
+        (tmp_path / "big.txt").write_text(
+            "Error executing run_shell: an ordinary output line\n" + "x" * 200_000
+        )
+        monkeypatch.setattr(impl, "OUTPUT_MARGIN", 100)
+        out = execute_tool("read_file", {"path": str(tmp_path / "big.txt")})
+        assert "condensed" in out
+        assert count_tokens(out) <= 100
+
     def test_byte_budget_fallback_keeps_head_and_tail(self, monkeypatch):
         from coding_agent.compaction import condense_tool_output
 
