@@ -9,11 +9,18 @@ of the resumed conversation) and ``/resume`` (play ``session.json``), see
 :func:`parse_command` and :func:`read_interactive_command`. While a prompt is
 being typed, Ctrl-C discards the line and brings the prompt back (a Ctrl-C on
 an empty first prompt line quits -- see :func:`_interrupted_input`).
+
+Every start is also checked for its sandbox: ``main`` calls
+:func:`_warn_not_in_docker` (based on :func:`is_docker`), which prints a red
+warning banner when the agent runs *outside* a Docker container -- the tools
+then act on the host's real filesystem.
 """
 
 import argparse
 import os
 import sys
+
+from rich.panel import Panel
 
 from . import config, logger, run_agent, session
 from .prompts import COMMAND_HELP, INIT_PROMPT, PROMPT_HEADER
@@ -312,6 +319,65 @@ def is_binary() -> bool:
 _BIN_NAME = "coding-agent"
 
 
+def is_docker() -> bool:
+    """Whether this process is running inside a Docker container.
+
+    Docker writes a ``/proc/1/cgroup`` line naming ``docker`` (cgroup v1) or
+    ``/docker.service`` / the ``docker-<id>.scope`` slice (cgroup v2), and --
+    since Docker 22.06 (and containerd's own OCI hook, which is how the cgroup
+    v2 marker appears) -- drops a ``/.dockerenv`` file at the container's root
+    for every runtime. Podman and containerd-based stacks (Kubernetes) leave
+    the ``containerd`` marker the same way, so those count too.
+
+    The check is deliberately read-only and cheap (two ``os.path.exists`` /
+    ``open`` calls, no subprocess): ``main`` runs it at *every* start to print
+    the outside-docker warning (see ``_warn_not_in_docker``), so it must never
+    fail or hang -- hence the bare ``except OSError``.
+    """
+    try:
+        if os.path.exists("/.dockerenv"):
+            return True
+        with open("/proc/1/cgroup", encoding="utf-8") as handle:
+            cgroup = handle.read()
+    except OSError:
+        return False
+    return "docker" in cgroup or "containerd" in cgroup
+
+
+def _warn_not_in_docker() -> None:
+    """Print the red warning banner when the agent runs outside Docker.
+
+    The agent's tools run commands directly on the host it was started on, so
+    an accidental start outside a container can touch the real system; the
+    banner makes that visible before the first prompt is read. A missing or
+    unreadable ``/proc`` never breaks the start: if the check itself fails,
+    the conservative (warn) answer is the safe one.
+    """
+    from rich.console import Console
+
+    try:
+        in_docker = is_docker()
+    except OSError:  # pragma: no cover -- is_docker already guards this
+        in_docker = False
+    logger.log(f"docker check: {'in docker' if in_docker else 'NOT in docker'}")
+    if in_docker:
+        return
+    banner = Console()
+    banner.print(
+        Panel(
+            "[bold red]WARNING: the coding agent is NOT running inside a "
+            "Docker container.[/bold red]\n"
+            "Its tools (run_shell, write_file, delete_file, ...) execute "
+            "directly on this machine's filesystem -- a mistake outside a "
+            "container can damage real files. Start the agent inside a "
+            "Docker container to keep the blast radius bounded.",
+            title="Not in Docker",
+            title_align="left",
+            border_style="red",
+        )
+    )
+
+
 def _report_resume(session_file: str) -> None:
     """Print what ``session_file`` holds, for the ``/resume`` command."""
     try:
@@ -514,6 +580,10 @@ def main(argv: list[str] | None = None) -> None:
         logger.enable_logging(True)
         logger.setup_logging()
         logger.log(f"session starting (cwd={os.getcwd()})")
+    # Verify (and warn about) the sandbox before anything is read or run: the
+    # agent's tools act on whatever machine it was started on, so a start
+    # outside a Docker container gets the red warning banner up front.
+    _warn_not_in_docker()
     if args.prompt is not None:
         # ``--prompt`` was passed: run on it verbatim and exit when the answer
         # is in -- the pre-argument behaviour, no interactive prompt and no

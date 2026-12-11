@@ -24,6 +24,20 @@ def clean_argv(monkeypatch):
     monkeypatch.setattr("sys.argv", ["main.py"])
 
 
+@pytest.fixture(autouse=True)
+def in_docker(monkeypatch):
+    """Run every test as if the agent was started inside a Docker container.
+
+    The sandbox check at the top of ``main()`` would otherwise print the red
+    "Not in Docker" warning banner on whatever machine runs the suite (and the
+    warning text would land in the captured console output the other tests
+    assert on). The real ``cli.is_docker`` stays reachable (the docker tests
+    exercise it directly) by pinning its two markers -- ``/.dockerenv`` and
+    ``/proc/1/cgroup`` -- to "container" contents here.
+    """
+    _fake_docker_root(monkeypatch, dockerenv=True, cgroup="0::/docker/abc123\n")
+
+
 def test_api_key_is_set():
     assert config.API_KEY.strip()
 
@@ -503,3 +517,93 @@ def test_base_url_ignores_a_blank_env_override(monkeypatch):
     # An empty variable is not a place to reach a proxy: fall back, don't break.
     monkeypatch.setenv("OPENAI_BASE_URL", "   ")
     assert config._base_url_from_env() == "http://localhost:9931/v1"
+
+
+def _fake_docker_root(monkeypatch, dockerenv: bool, cgroup: str):
+    """Serve the docker markers from fake contents: ``/.dockerenv`` + ``/proc``.
+
+    ``open``/``os.path.exists`` are patched in ``builtins`` (``cli`` resolves
+    both through it) so the check looks at the given contents instead of the
+    machine running the tests.
+    """
+    import builtins
+    import io
+
+    real_open = io.open  # the real builtin, resolved here and *not* patchable
+
+    def fake_exists(path):
+        return str(path) == "/.dockerenv" and dockerenv
+
+    def fake_open(path, *a, **k):
+        if str(path) == "/proc/1/cgroup":
+            return io.StringIO(cgroup)
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(cli.os.path, "exists", fake_exists)
+
+
+def test_is_docker_detects_the_dockerenv_file(monkeypatch):
+    _fake_docker_root(monkeypatch, dockerenv=True, cgroup="0::/\n")
+    assert cli.is_docker() is True
+
+
+def test_is_docker_detects_the_cgroup_marker(monkeypatch):
+    # No ``/.dockerenv``, but the cgroup lines name Docker's own scope.
+    _fake_docker_root(monkeypatch, dockerenv=False, cgroup="0::/docker/abc123\n")
+    assert cli.is_docker() is True
+
+
+def test_is_docker_false_outside_a_container(monkeypatch):
+    _fake_docker_root(monkeypatch, dockerenv=False, cgroup="0::/init.scope\n")
+    assert cli.is_docker() is False
+
+
+def test_is_docker_never_raises_when_proc_is_missing(monkeypatch):
+    """A machine without ``/proc`` (or an unreadable one) is a clean False."""
+    import builtins
+
+    def no_proc(path, *a, **k):
+        raise OSError("no /proc here")
+
+    monkeypatch.setattr(cli.os.path, "exists", lambda path: False)
+    monkeypatch.setattr(builtins, "open", no_proc)
+    assert cli.is_docker() is False
+
+
+def test_warn_not_in_docker_prints_the_red_banner(monkeypatch, capsys):
+    """Outside a container the start is greeted by the red warning banner."""
+    monkeypatch.setattr(cli, "is_docker", lambda: False)
+    cli._warn_not_in_docker()
+    out = capsys.readouterr().out
+    assert "WARNING: the coding agent is NOT running inside a Docker container." in out
+    assert "Not in Docker" in out
+
+
+def test_warn_not_in_docker_is_silent_inside_docker(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "is_docker", lambda: True)
+    cli._warn_not_in_docker()
+    assert capsys.readouterr().out == ""
+
+
+def test_main_warns_when_not_in_docker(monkeypatch, capsys):
+    """``main()`` runs the check at every start, before the first prompt."""
+    captured = _stub_run_agent(monkeypatch)
+    monkeypatch.setattr(cli, "is_docker", lambda: False)
+    _typed_input(monkeypatch, ["/exit"])
+    cli.main()
+
+    out = capsys.readouterr().out
+    assert "NOT running inside a Docker container" in out
+    # The warning must not stop the session: /exit still works.
+    assert captured["calls"] == []
+    assert "Exiting." in out
+
+
+def test_main_is_silent_inside_docker(monkeypatch, capsys):
+    _stub_run_agent(monkeypatch)
+    # The autouse ``in_docker`` fixture pins is_docker to True here.
+    _typed_input(monkeypatch, ["/exit"])
+    cli.main()
+
+    assert "NOT running inside a Docker container" not in capsys.readouterr().out

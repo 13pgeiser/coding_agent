@@ -57,6 +57,19 @@ anything that is not a command is prompt text. Commands only exist for the
 interactive prompt (`DEFAULT_PROMPT is None`), and at a `Follow-up>` prompt too
 -- where `/init` runs the same task as at startup.
 
+### The Docker sandbox check
+
+`cli.py:main` runs the sandbox check at *every* start (both the `--prompt` and
+the interactive path), before anything is read or run: `cli.py:is_docker` looks
+for Docker's own markers -- the `/.dockerenv` file and the `docker` /
+`/kubepods` lines Docker (or Podman) writes to `/proc/1/cgroup` -- and
+`cli.py:_warn_not_in_docker` prints a **red `Not in Docker` warning banner**
+(a `rich` panel with a red border) when neither is there, because the agent's
+tools (`run_shell`, `write_file`, ...) execute directly on the machine the
+agent was started on. The check is read-only and cheap; the result is also
+written to the log, and a failed check (no `/proc`, e.g.) never breaks the
+start -- it just prints the warning.
+
 ### A `/word` that names no command is an error, not a prompt
 
 `cli.py:unknown_command` decides it: a line whose *first word* starts with `/`
