@@ -59,8 +59,10 @@ MODEL: str | None = None
 # would fail *every* completion, so instead of sending it blind the loop falls
 # back to a level the model accepts, or sends no effort at all and lets the model
 # use its own default -- warning the operator rather than stopping the run.
-# ``"medium"`` is a balanced default between depth and speed.
-REASONING_EFFORT = "low"
+# ``"high"`` is the default: depth over speed, since the level is only sent
+# when the proxy verifies it as supported (and a refused level degrades to
+# none rather than failing the run).
+REASONING_EFFORT = "high"
 
 # Upper bound (in tokens) on the context window the loop will use, or ``None`` /
 # ``0`` to use whatever the proxy reports with no cap.

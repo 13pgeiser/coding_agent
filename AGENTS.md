@@ -8,7 +8,7 @@ and where the details live. Each area has its own document under [`docs/`](docs/
 
 | doc | what it covers |
 | --- | --- |
-| [docs/cli.md](docs/cli.md) | task input (`--prompt`, `DEFAULT_PROMPT`, interactive prompt), `/exit` `/compact` `/resume`, the eleven tools |
+| [docs/cli.md](docs/cli.md) | task input (`--prompt`, `DEFAULT_PROMPT`, interactive prompt), `/exit` `/init` `/compact` `/resume`, the eleven tools |
 | [docs/console-output.md](docs/console-output.md) | the `rich` rendering: live `Thinking` panel, spinner, step panels, context footer |
 | [docs/logging.md](docs/logging.md) | the uncapped `log.txt`: what is recorded, tracebacks, the excepthook |
 | [docs/sessions.md](docs/sessions.md) | `session.json` checkpoints, replay/resume rules, Ctrl-C abort, follow-ups, step budget & `handover.md` |
@@ -84,7 +84,7 @@ SDK's per-phase timeout only fires between chunks) — see
 
 The task comes from `--prompt` (run and exit when answered) or, with no flag,
 from an interactive prompt typed line by line until an empty line / Ctrl-D,
-where `/exit`, `/compact` and `/resume` are recognised and answered runs are
+where `/exit`, `/init`, `/compact` and `/resume` are recognised and answered runs are
 followed by a `Follow-up>` prompt. The loop then hands the conversation to the
 model and executes the eleven tools it asks for (`run_shell`, `write_file`,
 `read_file`, `edit_file`, `multi_edit`, `append_file`, `delete_file`, `glob`,
