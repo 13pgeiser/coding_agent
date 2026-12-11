@@ -57,6 +57,19 @@ anything that is not a command is prompt text. Commands only exist for the
 interactive prompt (`DEFAULT_PROMPT is None`), and at a `Follow-up>` prompt too
 -- where `/init` runs the same task as at startup.
 
+### A `/word` that names no command is an error, not a prompt
+
+`cli.py:unknown_command` decides it: a line whose *first word* starts with `/`
+but is not one of `/exit`, `/init`, `/compact`, `/resume` is a mistyped command
+(`/quuit`, `/help`, `/foo`). The line is reported -- `Unknown command: /quuit --
+commands are /exit, /init, ...`, plus a note that it is *not* being sent to the
+agent -- and the prompt is asked again, so the text never reaches the model as a
+task (which is what happened before: the typo was answered as a prompt). This
+applies at every prompt that reads a line: the `Prompt>` command line, the
+continuation lines of a multi-line prompt, and the `Follow-up>` prompt. A slash
+anywhere else (`add a / to the header`, `a/b`) is plain prompt text, and an empty
+line at `Follow-up>` still ends the session.
+
 ## Follow-up prompts
 
 See [sessions.md](sessions.md#follow-up-prompts-interactive-mode-only): after

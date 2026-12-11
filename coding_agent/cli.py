@@ -18,13 +18,43 @@ import sys
 from . import config, logger, run_agent, session
 from .prompts import COMMAND_HELP, INIT_PROMPT, PROMPT_HEADER
 
-# Commands understood *at a follow-up prompt* too: ``/exit`` quits, ``/compact``
-# and ``/resume`` run the agent the way the startup commands do.
-_FOLLOWUP_COMMANDS = ("/exit", "/init", "/compact", "/resume")
+# Every command the interactive prompt and the follow-up prompt understand.
+# ``/exit`` quits, ``/compact`` and ``/resume`` run the agent the way the
+# startup commands do, ``/init`` runs the AGENTS.md task.
+_COMMANDS = ("/exit", "/init", "/compact", "/resume")
+
+# Commands understood *at a follow-up prompt* too (same set, kept separate
+# because the follow-up prompt prints it in its own help line).
+_FOLLOWUP_COMMANDS = _COMMANDS
 
 # ``None`` (the default) means the prompt is read interactively at startup (see
 # ``resolve_prompt``); a non-empty string is used verbatim as the hardcoded task.
 DEFAULT_PROMPT = None
+
+
+def _first_word(line: str) -> str:
+    """The command-ish first word of ``line``, lower-cased (``""`` when empty)."""
+    stripped = line.strip()
+    return stripped.split(maxsplit=1)[0].lower() if stripped else ""
+
+
+def unknown_command(line: str) -> str | None:
+    """Return the mistyped command in ``line``, or ``None`` when there is none.
+
+    A line is a *mistyped* command when its first word starts with ``/`` but is
+    not one of :data:`_COMMANDS` -- the operator obviously meant to type a
+    command (``/quuit``, ``/help``, ``/foo``), so silently sending it to the
+    model as a prompt would be a surprise: the agent would answer a question
+    nobody asked. The caller reports the typo and asks again instead.
+
+    Only a *leading* slash counts: ``/home/phoenix`` as the first word of a
+    prompt is still an error to report (a mistyped path), while a slash later in
+    the line (``add / to the header``) is plain prompt text.
+    """
+    word = _first_word(line)
+    if word.startswith("/") and word not in _COMMANDS:
+        return word
+    return None
 
 
 def parse_command(line: str) -> str | None:
@@ -33,7 +63,9 @@ def parse_command(line: str) -> str | None:
     Only a line whose first word is ``/exit``, ``/init``, ``/compact`` or
     ``/resume`` is a command (the word may carry arguments, which are ignored --
     none of them takes any); anything else is prompt text and is handled by the
-    caller. The commands are typed *instead of* a prompt, before the first line
+    caller -- except a *leading* slash that names no command, which is a typo the
+    caller should report rather than run (see :func:`unknown_command`). The
+    commands are typed *instead of* a prompt, before the first line
     (see :func:`read_interactive_command`):
 
     * ``/exit`` -- quit without running anything (exit code 0);
@@ -47,8 +79,8 @@ def parse_command(line: str) -> str | None:
       ``run_agent`` replays the checkpoint and continues where the interrupted
       run stopped).
     """
-    word = line.strip().split(maxsplit=1)[0].lower() if line.strip() else ""
-    if word in ("/exit", "/init", "/compact", "/resume"):
+    word = _first_word(line)
+    if word in _COMMANDS:
         return word
     return None
 
@@ -118,6 +150,25 @@ def _interrupted_input(prompt_text: str) -> str:
         raise _PromptInterrupted from None
 
 
+def _report_unknown_command(line: str) -> None:
+    """Tell the operator that ``line`` starts with an unknown ``/command``.
+
+    Shared by the startup prompt, the continuation lines and the follow-up
+    prompt: every place that reads a line asks :func:`unknown_command` first and
+    re-asks on a typo, so a mistyped command never reaches the model as a
+    prompt (which is what used to happen -- the text was answered as a task).
+    """
+    known = ", ".join(_COMMANDS)
+    print(
+        f"Unknown command: {unknown_command(line)} -- "
+        f"commands are {known}. "
+        "It is *not* sent to the agent as a prompt; type a prompt or a "
+        "command instead.",
+        file=sys.stderr,
+    )
+    logger.log(f"unknown command: {unknown_command(line)}")
+
+
 def read_interactive_command() -> tuple[str | None, str]:
     """Read one command line at the ``Prompt>`` prompt.
 
@@ -128,20 +179,30 @@ def read_interactive_command() -> tuple[str | None, str]:
     because a line that is not a command is the *first line of the prompt*:
     it must not be thrown away, or a one-line prompt typed at ``Prompt>``
     would be lost and the run would see no prompt at all.
+
+    A line that *looks* like a command -- its first word starts with ``/`` but
+    names none of them -- is a typo, not a prompt: it is reported (see
+    :func:`_report_unknown_command`) and the prompt is asked again instead of
+    being handed to the model as a task (see :func:`unknown_command`).
     """
     print(PROMPT_HEADER)
     print(COMMAND_HELP)
-    try:
-        line = input("Prompt> ")
-    except EOFError:
-        return None, ""
-    except KeyboardInterrupt:
-        # Ctrl-C on the (empty) first prompt line is the quit gesture, like
-        # it is in :func:`read_interactive_prompt` -- exit cleanly, no traceback.
-        logger.log("session exited by the user (Ctrl-C at prompt)")
-        print("Exiting.")
-        raise SystemExit(0) from None
-    return parse_command(line), line
+    while True:
+        try:
+            line = input("Prompt> ")
+        except EOFError:
+            return None, ""
+        except KeyboardInterrupt:
+            # Ctrl-C on the (empty) first prompt line is the quit gesture, like
+            # it is in :func:`read_interactive_prompt` -- exit cleanly, no
+            # traceback.
+            logger.log("session exited by the user (Ctrl-C at prompt)")
+            print("Exiting.")
+            raise SystemExit(0) from None
+        if unknown_command(line):
+            _report_unknown_command(line)
+            continue
+        return parse_command(line), line
 
 
 def read_interactive_prompt(first_line: str = "") -> str:
@@ -186,6 +247,12 @@ def read_interactive_prompt(first_line: str = "") -> str:
             continue
         if not line.strip():
             break
+        if unknown_command(line):
+            # A mistyped command on a continuation line is a typo, not prompt
+            # text: report it and ask for the line again rather than folding
+            # ``/quuit`` into the task (see :func:`unknown_command`).
+            _report_unknown_command(line)
+            continue
         lines.append(line)
     prompt = "\n".join(lines).strip()
     if not prompt:
@@ -364,12 +431,17 @@ def read_followup_prompt(previous: str) -> str | None:
             print("[dim]Interrupted -- ask for the follow-up again.[/dim]")
             continue
         command = parse_command(line)
-        if command in ("/init", "/compact", "/resume"):
-            return command
-        if command == "/exit":
-            return None
+        if command in _COMMANDS:
+            # ``/exit`` ends the session; the others replace the follow-up run.
+            return None if command == "/exit" else command
         if not line.strip():
             return None
+        if unknown_command(line):
+            # A mistyped command at the follow-up prompt is a typo, not a
+            # follow-up: report it and ask again (an empty line still ends the
+            # session).
+            _report_unknown_command(line)
+            continue
         return line.strip()
 
 

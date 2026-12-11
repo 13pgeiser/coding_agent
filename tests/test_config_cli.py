@@ -188,6 +188,63 @@ def test_main_exit_command(monkeypatch, capsys):
     assert "Exiting." in capsys.readouterr().out
 
 
+def test_unknown_command_detection():
+    """A leading slash that names no command is a mistyped command."""
+    assert cli.unknown_command("/quuit") == "/quuit"
+    assert cli.unknown_command("/foo now") == "/foo"
+    assert cli.unknown_command("  /EXIT2 ") == "/exit2"
+    # Known commands are not unknown ...
+    assert cli.unknown_command("/exit") is None
+    # ... nor is prompt text, and a slash elsewhere in the line is fine.
+    assert cli.unknown_command("") is None
+    assert cli.unknown_command("do the thing") is None
+    assert cli.unknown_command("add a / to the header") is None
+    assert cli.unknown_command("a/b") is None
+
+
+def test_main_unknown_command_is_reported_and_reasked(monkeypatch, capsys):
+    """``/quuit`` prints an error and asks again -- it is never a prompt."""
+    captured = _stub_run_agent(monkeypatch)
+    _typed_input(monkeypatch, ["/quuit", "/help", "do the thing", ""])
+    cli.main()
+
+    # The mistyped commands were consumed by the error; only the prompt ran.
+    assert "do the thing" in captured["prompt"]
+    err = capsys.readouterr().err
+    assert "Unknown command: /quuit" in err
+    assert "Unknown command: /help" in err
+    # The operator is told what the commands are ...
+    assert "/exit" in err
+    # ... and that the text was not sent to the agent as a prompt.
+    assert "not" in err and "sent to the agent as a prompt" in err
+
+
+def test_read_interactive_command_reports_unknown_command(monkeypatch):
+    """``read_interactive_command`` re-asks instead of returning a typo."""
+    _typed_input(monkeypatch, ["/quuit", "/exit"])
+    assert cli.read_interactive_command() == ("/exit", "/exit")
+
+
+def test_read_interactive_prompt_skips_unknown_command_lines(monkeypatch, capsys):
+    """A mistyped command on a continuation line is not folded into the prompt."""
+    _typed_input(monkeypatch, ["first", "/quuit", "second", ""])
+    assert cli.read_interactive_prompt() == "first\nsecond"
+    assert "Unknown command: /quuit" in capsys.readouterr().err
+
+
+def test_read_followup_prompt_reports_unknown_command(monkeypatch, capsys):
+    """At the follow-up prompt a mistyped command asks again, it is not text."""
+    _typed_input(monkeypatch, ["/quuit", "refine it"])
+    assert cli.read_followup_prompt("p") == "refine it"
+    assert "Unknown command: /quuit" in capsys.readouterr().err
+
+
+def test_read_followup_prompt_empty_line_still_ends_session(monkeypatch):
+    """The typo check must not swallow the empty line that ends the session."""
+    _typed_input(monkeypatch, [""])
+    assert cli.read_followup_prompt("p") is None
+
+
 def test_main_resume_command_without_checkpoint_asks_for_prompt(monkeypatch):
     """``/resume`` with no session.json falls through to the prompt."""
     captured = _stub_run_agent(monkeypatch)
